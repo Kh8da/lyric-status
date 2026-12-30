@@ -5,7 +5,7 @@
 **Lyric Status is a free Windows app that shows the lyrics of the song you're playing on your Discord profile, line by line as it's sung.** It works with Spotify, Apple Music, music in your browser and any other player that shows up in Windows' media controls. It doesn't need a Discord token, a Spotify API key or an account. The whole app is one file of about 1 MB, written in Rust.
 
 <p align="center">
-<a href="#getting-started"><b>Get started</b></a> &nbsp;·&nbsp; <a href="#every-feature"><b>Every feature</b></a> &nbsp;·&nbsp; <a href="#questions-and-answers"><b>Questions and answers</b></a> &nbsp;·&nbsp; <a href="#what-it-stores-and-sends"><b>Privacy</b></a>
+<a href="https://github.com/Kh8da/lyric-status/releases/latest/download/LyricStatusSetup.exe"><b>Download for Windows</b></a> &nbsp;·&nbsp; <a href="#every-feature"><b>Every feature</b></a> &nbsp;·&nbsp; <a href="#questions-and-answers"><b>Questions and answers</b></a> &nbsp;·&nbsp; <a href="#what-it-stores-and-sends"><b>Privacy</b></a>
 </p>
 
 <p align="center">
@@ -85,7 +85,17 @@ Not every player allows all of that. Apple Music, for one, doesn't let other pro
 
 Lyric Status is made for Windows 10 and 11, 64-bit, and needs the Discord app on the same PC.
 
-There's no ready-made download of this version yet, so you build it yourself. You need Rust and the Visual Studio C++ build tools.
+1. Download [LyricStatusSetup.exe](https://github.com/Kh8da/lyric-status/releases/latest/download/LyricStatusSetup.exe) (about 1 MB) and run it. It doesn't need administrator rights.
+2. Open Discord on the same PC.
+3. Play a song.
+
+The file isn't signed, so Windows may say "Windows protected your PC" the first time. Press **More info**, then **Run anyway**.
+
+To use it without installing, download [LyricStatus.exe](https://github.com/Kh8da/lyric-status/releases/latest/download/LyricStatus.exe) instead and run that.
+
+### Build it yourself
+
+You need Rust and the Visual Studio C++ build tools.
 
 ```
 git clone https://github.com/Kh8da/lyric-status.git
@@ -93,17 +103,13 @@ cd lyric-status
 cargo build --release
 ```
 
-1. Run `target\release\LyricStatus.exe`. To install it properly, copy it to `LyricStatusSetup.exe` and run that. A copy with `setup` in its name is the installer.
-2. Open Discord on the same PC.
-3. Play a song.
-
-`cargo test` runs the tests and saves pictures of every window in `target\look`.
+The app is `target\release\LyricStatus.exe`. A copy with `setup` in its name is the installer. `cargo test` runs the tests and saves pictures of every window in `target\look`.
 
 ## Questions and answers
 
 ### How do I show song lyrics on my Discord profile?
 
-Run Lyric Status, open the Discord app on the same PC and play a song. The app finds the lyrics by itself and puts the current line on your profile. There's nothing to set up.
+Install Lyric Status, open the Discord app on the same PC and play a song. The app finds the lyrics by itself and puts the current line on your profile. There's nothing to set up.
 
 ### Which music players does it work with?
 
