@@ -27,11 +27,19 @@ pub struct Clock {
     stamp: i64,
     /// Until then, reports from before a jump are not believed.
     hold: f64,
+    /// Where someone chose to go. Players often land a little before that, but what comes
+    /// before it is not what was asked for, so it is never shown.
+    chosen: f64,
 }
 
 impl Clock {
     /// Milliseconds into the song. `now` is in milliseconds too.
     pub fn at(&self, now: f64) -> f64 {
+        self.really(now).max(self.chosen)
+    }
+
+    /// The same, even when that is still before the chosen place.
+    fn really(&self, now: f64) -> f64 {
         if self.playing { self.at + (now - self.since).max(0.) * self.rate } else { self.at }
     }
 
@@ -42,40 +50,60 @@ impl Clock {
 
     /// How long until the song reaches `ms`. None while it stands still.
     pub fn until(&self, ms: f64, now: f64) -> Option<f64> {
-        self.playing.then(|| (ms - self.at(now)).max(0.) / self.rate)
+        self.playing.then(|| if ms <= self.chosen { 0. } else { (ms - self.really(now)).max(0.) / self.rate })
     }
 
     /// A different song started.
     pub fn restart(&mut self, r: Report, now: f64, first: bool) {
         // Some players name the new song before they reset the position.
         let old = !first && r.stamp == self.stamp;
-        *self = Self { at: if old { 0. } else { place(&r) }, since: now, rate: speed(&r), playing: r.playing, stamp: r.stamp, hold: 0. };
+        *self = Self { at: if old { 0. } else { place(&r) }, since: now, rate: speed(&r), playing: r.playing, stamp: r.stamp, hold: 0., chosen: 0. };
     }
 
     /// Goes to a place in the song without waiting for the player to say so.
     pub fn jump(&mut self, ms: f64, now: f64) {
-        (self.at, self.since, self.hold) = (ms.max(0.), now, now + 700.);
+        let ms = ms.max(0.);
+        (self.at, self.since, self.hold, self.chosen) = (ms, now, now + 700., ms);
+    }
+
+    /// The player says where a jump has really taken it, as some only go to whole seconds.
+    pub fn land(&mut self, ms: f64, now: f64) {
+        let short = self.chosen - ms;
+        if short > 20. && short < LATE && self.really(now) - self.chosen < LATE {
+            (self.at, self.since) = (ms, now);
+        }
     }
 
     /// Pauses or goes on, before the player says so.
     pub fn play(&mut self, on: bool, now: f64) {
-        (self.at, self.since, self.playing) = (self.at(now), now, on);
+        (self.at, self.since, self.playing) = (self.really(now), now, on);
     }
 
     /// The same song goes on.
     pub fn hear(&mut self, r: Report, now: f64) {
-        let here = self.at(now);
+        let here = self.really(now);
         let news = r.stamp != self.stamp;
         let resumed = r.playing && !self.playing;
         let said = place(&r);
+        let mut chosen = self.chosen;
+        // Whole seconds are rounded down, so being less than one behind means nothing.
+        let rounded = r.at % 1000. == 0. && here - said < 1000.;
         let at = if !news || (now < self.hold && (said - here).abs() > LATE) {
             here
-        } else if said >= here || here - said > LATE || resumed {
+        } else if here - said > LATE {
+            // It has gone back, or never went there.
+            chosen = 0.;
+            said
+        } else if said >= here || resumed && !rounded {
+            if said < chosen {
+                // It waits right here until the player has caught up.
+                chosen = here.max(chosen);
+            }
             said
         } else {
             here
         };
-        *self = Self { at, since: now, rate: speed(&r), playing: r.playing, stamp: r.stamp, hold: self.hold };
+        *self = Self { at, since: now, rate: speed(&r), playing: r.playing, stamp: r.stamp, hold: self.hold, chosen };
     }
 }
 
@@ -156,6 +184,53 @@ mod tests {
         assert_eq!(c.at(2000.), 11_000.);
         c.play(false, 2500.);
         assert_eq!((c.at(9000.), c.playing), (11_500., false));
+    }
+
+    /// Clicks a line that starts at 62.7 seconds and looks at what follows every 10 ms.
+    fn shown_after(mut c: Clock, reports: &[(f64, Report)]) -> Vec<f64> {
+        c.jump(62_700., 1000.);
+        let mut left = reports.iter().peekable();
+        (0..300).map(|i| {
+            let now = 1000. + i as f64 * 10.;
+            while let Some((_, r)) = left.next_if(|r| r.0 <= now) {
+                c.hear(*r, now);
+            }
+            c.at(now)
+        }).collect()
+    }
+
+    #[test]
+    fn a_chosen_line_never_shows_the_one_before_it() {
+        // Apple Music rounds down, and stops for a moment to load.
+        let rounded = [(1100., say(62_000., 0., false, 2)), (1400., say(62_000., 0., true, 3)), (2300., say(63_000., 0., true, 4))];
+        // Others say it exactly, but begin a little early.
+        let early = [(1100., say(62_500., 0., false, 2)), (1300., say(62_450., 0., true, 3)), (2300., say(63_450., 0., true, 4))];
+        // Or go on without a word about it.
+        let plain = [(1200., say(62_600., 0., true, 2))];
+        for reports in [&rounded[..], &early, &plain] {
+            let seen = shown_after(started(10_000.), reports);
+            assert!(seen.iter().all(|at| *at >= 62_700.), "{reports:?}");
+            assert!(seen.windows(2).all(|w| w[1] >= w[0]) && *seen.last().unwrap() > 64_000., "it goes on");
+        }
+        // Even while it stands still.
+        let seen = shown_after(started(10_000.), &[(1100., say(62_000., 0., false, 2))]);
+        assert!(seen.iter().all(|at| *at >= 62_700.));
+    }
+
+    #[test]
+    fn a_jump_that_lands_early_stays_in_time_with_the_music() {
+        let mut c = started(10_000.);
+        c.jump(62_700., 1000.);
+        c.land(62_000., 1100.);
+        assert_eq!([c.at(1100.), c.at(1700.), c.at(1800.), c.at(2300.)], [62_700., 62_700., 62_700., 63_200.]);
+        assert_eq!([c.until(62_700., 1100.), c.until(64_000., 1100.)], [Some(0.), Some(2000.)]);
+        // Old news about an earlier jump changes nothing.
+        c.jump(90_000., 3000.);
+        c.land(62_000., 3050.);
+        assert_eq!(c.at(3100.), 90_100.);
+        // Going back in the player itself still counts.
+        c.hear(say(30_000., 0., true, 9), 9000.);
+        assert_eq!(c.at(9000.), 30_000.);
     }
 
     #[test]

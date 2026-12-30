@@ -36,6 +36,8 @@ pub struct Side {
     pub shuffle: Option<bool>,
     pub repeat: Option<Repeat>,
     pub seek: bool,
+    /// Where a jump has led to, from 0 to 1.
+    pub landed: Option<f64>,
 }
 
 #[derive(Clone, Copy)]
@@ -247,8 +249,10 @@ impl Hand {
         kept.shuffle = self.button(&all, Which::Shuffle).or(kept.shuffle.take());
         kept.repeat = self.button(&all, Which::Repeat).or(kept.repeat.take());
         kept.line = all.iter().find(|e| id(e) == LINE && range(e).is_some()).cloned().or(kept.line.take());
+        let mut landed = None;
         if let (Ask::Seek(part), Some((slide, low, high))) = (ask, kept.line.as_ref().and_then(range)) {
-            let _ = unsafe { slide.SetValue(low + (high - low) * part.clamp(0., 1.)) };
+            let done = unsafe { slide.SetValue(low + (high - low) * part.clamp(0., 1.)).and_then(|_| slide.CurrentValue()) };
+            landed = done.ok().map(|v| (v - low) / (high - low));
         }
         match (ask, &kept.shuffle, &kept.repeat) {
             (Ask::Shuffle(to), Some(b), _) if mixed(b) != Some(to) => {
@@ -267,6 +271,7 @@ impl Hand {
             shuffle: kept.shuffle.as_ref().and_then(mixed),
             repeat: kept.repeat.as_ref().map(|b| kept.reader.read(&Face::of(b))),
             seek: kept.line.as_ref().and_then(range).is_some(),
+            landed,
         }
     }
 }
@@ -442,16 +447,17 @@ mod tests {
                 assert_ne!(unsafe { IsIconic(w as _) }, 0);
             }
             println!("minimized {minimized}, found again {}", seen && hand.bar(&[w]).is_some());
-            assert_eq!(go(Ask::Look, seen), Side { shuffle: Some(false), repeat: Some(Repeat::Off), seek: true });
-            for part in [0.25, 0.9, 0.5] {
-                assert!(go(Ask::Seek(part), seen).seek);
+            assert_eq!(go(Ask::Look, seen), Side { shuffle: Some(false), repeat: Some(Repeat::Off), seek: true, landed: None });
+            for part in [0.2534, 0.9, 0.5] {
+                let s = go(Ask::Seek(part), seen);
+                assert!(s.seek && (s.landed.unwrap() - part).abs() < 1. / 240., "{s:?}");
             }
             assert_eq!(go(Ask::Shuffle(true), seen).shuffle, Some(true));
             assert_eq!(go(Ask::Shuffle(true), seen).shuffle, Some(true), "it was on already");
             for r in [Repeat::All, Repeat::One, Repeat::Off, Repeat::All, Repeat::One, Repeat::Off] {
                 assert_eq!(go(Ask::Repeat(r), seen).repeat, Some(r));
             }
-            assert_eq!(go(Ask::Shuffle(false), seen), Side { shuffle: Some(false), repeat: Some(Repeat::Off), seek: true });
+            assert_eq!(go(Ask::Shuffle(false), seen), Side { shuffle: Some(false), repeat: Some(Repeat::Off), seek: true, landed: None });
         }
         assert!(hand.bar(&[]).is_none());
         println!("done");

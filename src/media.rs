@@ -32,6 +32,8 @@ pub enum News {
     Cover(Option<Image>),
     /// The same song paused, went on or jumped.
     Time(Report),
+    /// Where a jump has really led to, in milliseconds.
+    Landed(f64),
     /// What the player lets others do.
     Can(Can),
     /// How loud the player is, if it can be told.
@@ -278,7 +280,12 @@ fn follow(tell: &impl Fn(News)) -> Result<()> {
                         let _ = hand.get_or_insert_with(start).send(Ask::Look);
                     }
                 }
-                (Poke::Side(s), _) => side = *s,
+                (Poke::Side(s), _) => {
+                    side = Side { landed: None, ..*s };
+                    if let (Some(part), Some(l)) = (s.landed, &last) {
+                        tell(News::Landed(part * l.0.secs * 1000.));
+                    }
+                }
                 (Poke::Do(o @ (Order::Shuffle(_) | Order::Repeat(_))), Some(w)) => {
                     // The window already shows it as done. Not every player does what
                     // it agrees to, so a moment later it is asked how things stand.
@@ -530,6 +537,7 @@ mod tests {
             News::Song(s, r) => println!("song {s:?} {r:?}"),
             News::Cover(c) => println!("cover {:?}", c.map(|c| (c.w, c.h))),
             News::Time(r) => println!("time {r:?}"),
+            News::Landed(ms) => println!("landed at {ms}"),
             News::Can(c) => {
                 println!("{c:?}");
                 order(Order::Listen);

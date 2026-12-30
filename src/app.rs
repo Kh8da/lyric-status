@@ -213,6 +213,7 @@ fn heard(news: News) {
                 listen();
             }
         }
+        News::Landed(at) => NOW.with(|n| n.borrow_mut().clock.land(at, t)),
         News::Can(can) => {
             NOW.with(|n| n.borrow_mut().can = can);
             return view::refresh();
