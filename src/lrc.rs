@@ -2,7 +2,7 @@
 
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Line {
-    /// Milliseconds from the start of the song.
+    /// Milliseconds from the start of the song, or `LATER`.
     pub at: u32,
     pub text: String,
     /// How far into `text` the singing has got at some moments, where that is known.
@@ -11,8 +11,8 @@ pub struct Line {
 
 /// Stands for a stretch without words.
 pub const BREAK: &str = "♪";
-/// How far apart lines without times are put.
-const STEP: u32 = 3000;
+/// Stands in for the time of a line that has none yet.
+pub const LATER: u32 = u32::MAX;
 
 /// Milliseconds in a tag's inside such as `1:02.5`, `01:02.503` or `01:02:50`.
 fn stamp(s: &str) -> Option<u32> {
@@ -95,10 +95,22 @@ pub fn synced(text: &str) -> Vec<Line> {
     out
 }
 
-/// Lines without times, spread evenly.
+/// Lines without times.
 pub fn plain(text: &str) -> Vec<Line> {
-    let words = text.trim_start_matches('\u{feff}').lines().map(str::trim).filter(|l| !l.is_empty());
-    words.enumerate().map(|(i, t)| Line { at: i as u32 * STEP, text: t.into(), ..Default::default() }).collect()
+    let sung = |l: &&str| {
+        // Neither "[Chorus]" nor anything that has a time.
+        let tag = l.strip_prefix('[').and_then(|r| r.split_once(']'));
+        !l.is_empty() && !tag.is_some_and(|(t, rest)| rest.is_empty() || stamp(t.trim()).is_some())
+    };
+    let words = text.trim_start_matches('\u{feff}').lines().map(str::trim).filter(sung);
+    words.map(|t| Line { at: LATER, text: t.split_whitespace().collect::<Vec<_>>().join(" "), marks: vec![] }).collect()
+}
+
+/// What `write` has written: lines with times, then any that have none yet.
+pub fn kept(text: &str) -> Vec<Line> {
+    let mut l = synced(text);
+    l.extend(plain(text));
+    l
 }
 
 /// Whatever someone pasted.
@@ -111,7 +123,13 @@ pub fn write(lines: &[Line]) -> String {
     // Hundredths are what every player reads, thousandths keep it exact.
     let time = |t: u32| format!("{:02}:{:02}.{:03}", t / 60_000, t / 1000 % 60, t % 1000);
     lines.iter().map(|l| {
-        let mut text = if l.text == BREAK { String::new() } else { l.text.clone() };
+        if l.at == LATER {
+            return format!("{}\r\n", l.text);
+        }
+        if l.text == BREAK {
+            return format!("[{}] \r\n", time(l.at));
+        }
+        let mut text = l.text.clone();
         for (t, i) in l.marks.iter().rev() {
             text.insert_str(*i, &format!("<{}>", time(*t)));
         }
@@ -167,10 +185,14 @@ mod tests {
     }
 
     #[test]
-    fn text_without_times_is_spread_evenly() {
-        let l = read("one\r\n\r\n  two \nthree");
+    fn text_without_times_says_so() {
+        let l = read("[Chorus]\r\none\r\n\r\n  two \nthree");
         assert_eq!(l, plain("one\ntwo\nthree"));
-        assert_eq!(l.iter().map(|l| l.at).collect::<Vec<_>>(), [0, 3000, 6000]);
+        assert!(l.len() == 3 && l.iter().all(|l| l.at == LATER));
+        assert_eq!(kept(&write(&l)), l);
+        let half = kept("[ti:x]\n[00:01]a\n[00:03]\nb\nc");
+        assert_eq!(half.iter().map(|l| l.at).collect::<Vec<_>>(), [1000, 3000, LATER, LATER]);
+        assert_eq!(kept(&write(&half)), half);
         assert!(read(" \r\n \n").is_empty());
     }
 

@@ -14,7 +14,9 @@ use crate::{
     menu::{self, Entry},
     note,
     pixels::Image,
-    store, ui,
+    store,
+    sync::Take,
+    ui,
     view::{self, Page},
     win::{self, wide},
     words,
@@ -42,6 +44,7 @@ const WM_FOUND: u32 = WM_APP + 4;
 const WM_HITS: u32 = WM_APP + 5;
 const WM_DISCORD: u32 = WM_APP + 6;
 const WM_ART: u32 = WM_APP + 7;
+const WM_KEPT: u32 = WM_APP + 8;
 
 /// Enter on the tray icon. Missing from windows-sys.
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
@@ -59,6 +62,8 @@ pub enum Words {
     Quiet,
     Looking,
     Here,
+    /// Here, but not every line has a time.
+    Untimed,
     Missing,
     /// Taken away by hand.
     Removed,
@@ -248,6 +253,8 @@ fn new_song(song: Song, r: Report, t: f64) {
     listen();
     TURN.fetch_add(1, SeqCst);
     TRIES.set(0);
+    // The one for the song before would ask about this one.
+    unsafe { KillTimer(MAIN.get(), LOOKUP) };
     match store::load(&song) {
         Some(l) if l.is_empty() => put(Words::Removed, vec![]),
         Some(l) => put(Words::Here, l),
@@ -263,7 +270,13 @@ fn new_song(song: Song, r: Report, t: f64) {
 fn put(words: Words, mut lines: Vec<Line>) {
     NOW.with(|n| {
         let mut n = n.borrow_mut();
-        words::guess(&mut lines, (n.song.secs * 1000.) as u32);
+        let all = (n.song.secs * 1000.) as u32;
+        let words = if words == Words::Here && lines.iter().any(|l| l.at == lrc::LATER) { Words::Untimed } else { words };
+        if words == Words::Untimed {
+            words::spread(&mut lines, all);
+        } else {
+            words::guess(&mut lines, all);
+        }
         (n.words, n.lines, n.on) = (words, Rc::new(lines), None);
     });
 }
@@ -292,10 +305,16 @@ fn follow() -> bool {
     changed
 }
 
+/// Whether a song that has no lyrics to follow could be shown all the same. The
+/// title of a web page with a video on it is nobody else's business.
+pub fn bare(n: &Now) -> bool {
+    matches!(n.words, Words::Untimed | Words::Missing | Words::Removed | Words::Offline) && lrclib::worth_asking(&n.song)
+}
+
 /// What Discord should show now.
 fn wanted(n: &Now, c: &config::Config) -> Option<Said> {
     let lyric = n.words == Words::Here;
-    let bare = c.always && matches!(n.words, Words::Missing | Words::Removed | Words::Offline);
+    let bare = c.always && bare(n);
     if !c.on || !(lyric || bare) || (!n.clock.playing && c.clear_on_pause) {
         return None;
     }
@@ -329,7 +348,7 @@ fn wanted(n: &Now, c: &config::Config) -> Option<Said> {
 fn tell() {
     let (n, c) = (now(), config::get());
     let want = wanted(&n, &c);
-    if want.is_some() && !c.status && n.web_cover.is_none() {
+    if want.is_some() && !c.status && n.web_cover.is_none() && lrclib::worth_asking(&n.song) {
         find_cover(&n);
     }
     discord::show(want);
@@ -346,7 +365,8 @@ pub fn shown(n: &Now) -> (String, bool) {
         _ if !c.on => "Nothing, lyrics are off",
         Words::Quiet => "Nothing is playing",
         Words::Looking => "Looking for lyrics",
-        _ if n.words == Words::Here || c.always => "Nothing while the song is paused",
+        _ if n.words == Words::Here || c.always && bare(n) => "Nothing while the song is paused",
+        Words::Untimed => "Nothing, these lyrics have no times",
         _ => "Nothing, this song has no lyrics",
     };
     (why.into(), false)
@@ -435,6 +455,8 @@ fn found(turn: u32, r: Result<Option<Found>, Trouble>) {
     }
     rest_soon();
     match r {
+        // Not kept, as someone may add the times to LRCLib later.
+        Ok(Some(f)) if f.synced.is_none() && f.words.is_none() => use_now(f.lines()),
         Ok(Some(f)) => use_found(&f),
         Ok(None) => {
             put(Words::Missing, vec![]);
@@ -468,10 +490,14 @@ fn use_lines(lines: Vec<Line>) {
     if n.words == Words::Quiet {
         return note::show("Play the song first, then choose its lyrics.");
     }
+    check(store::save(&n.song, &lines), "The lyrics");
+    use_now(lines);
+}
+
+fn use_now(lines: Vec<Line>) {
     // Ends any lookup still under way.
     TURN.fetch_add(1, SeqCst);
     unsafe { KillTimer(MAIN.get(), LOOKUP) };
-    check(store::save(&n.song, &lines), "The lyrics");
     put(if lines.is_empty() { Words::Removed } else { Words::Here }, lines);
     follow();
     tell();
@@ -491,6 +517,56 @@ pub fn paste_lyrics() -> bool {
     }
     use_lines(lines);
     true
+}
+
+// ---- giving lyrics their times ----
+
+/// Begins to give the lyrics of this song their times, with its music from where they
+/// end. None when there are no words.
+pub fn take() -> Option<Take> {
+    let n = now();
+    if !matches!(n.words, Words::Here | Words::Untimed) {
+        return None;
+    }
+    // The window's lines have made up times. Lyrics that were not kept have none.
+    let lines = store::load(&n.song).filter(|l| !l.is_empty()).unwrap_or_else(|| {
+        n.lines.iter().map(|l| Line { at: lrc::LATER, text: l.text.clone(), marks: vec![] }).collect()
+    });
+    let t = Take::new(n.song.clone(), &lines);
+    if t.texts().is_empty() {
+        return None;
+    }
+    match t.last() {
+        _ if n.can.seek => seek(t.last().map_or(0., |l| l as f64 - 4000.)),
+        // Players that cannot jump start the song again with this.
+        None if n.can.back && position(&n) > 5000. => skip(false),
+        _ => {}
+    }
+    Some(t)
+}
+
+/// Keeps what was tapped, and shows it if the song is still on.
+pub fn keep(t: &Take) {
+    if t.changed() {
+        let r = store::save(&t.song, &t.lines()).map_err(|e| e.to_string());
+        // Later, because the window is busy with this one.
+        send(MAIN.get() as usize, WM_KEPT, (t.song.clone(), t.by_word, r));
+    }
+}
+
+fn kept(song: Song, by_word: bool, r: Result<(), String>) {
+    if let Err(e) = r {
+        note::show(&format!("The lyrics could not be saved: {e}"));
+    }
+    if by_word && !config::get().words {
+        change(|c| c.words = true);
+    }
+    let same = now().song;
+    if (&same.title, &same.artist) == (&song.title, &song.artist) {
+        if let Some(l) = store::load(&song).filter(|l| !l.is_empty()) {
+            use_now(l);
+        }
+    }
 }
 
 pub fn remove_lyrics() {
@@ -621,6 +697,10 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             if turn == SEARCH.load(SeqCst) {
                 view::hits(r);
             }
+        }
+        WM_KEPT => {
+            let (song, by_word, r) = *Box::from_raw(l as *mut (Song, bool, Result<(), String>));
+            kept(song, by_word, r);
         }
         WM_ART => {
             let (turn, url) = *Box::from_raw(l as *mut (u32, String));

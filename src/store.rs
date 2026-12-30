@@ -14,7 +14,7 @@ fn file(s: &Song) -> PathBuf {
 /// None when nothing is known. An empty list means the lyrics were removed and
 /// should stay away.
 pub fn load(s: &Song) -> Option<Vec<Line>> {
-    Some(lrc::synced(&String::from_utf8_lossy(&std::fs::read(file(s)).ok()?)))
+    Some(lrc::kept(&String::from_utf8_lossy(&std::fs::read(file(s)).ok()?)))
 }
 
 pub fn save(s: &Song, lines: &[Line]) -> io::Result<()> {

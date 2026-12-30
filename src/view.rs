@@ -7,7 +7,7 @@ use crate::{
     discord,
     field::{Did, Field},
     float::{self, Float, Panel},
-    flow::Flow,
+    flow::{Flow, Kind},
     geom::Rect,
     gfx::{self, Align, Canvas, Icon},
     list::Scroll,
@@ -17,6 +17,7 @@ use crate::{
     menu::{self, Entry},
     pixels::Image,
     setup,
+    sync::Take,
     ui::{self, Anim, Glow, Sheet, HAIR, SOFT, WHITE},
     win,
 };
@@ -44,6 +45,7 @@ pub enum Page {
     Now,
     Find,
     Settings,
+    Sync,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -56,6 +58,13 @@ enum Id {
     Help,
     /// Shows such songs on Discord all the same.
     Anyway,
+    /// Gives the lyrics their times.
+    Sync,
+    /// By line or by word.
+    Mode,
+    Undo,
+    Tap,
+    Done,
     Time,
     Previous,
     Play,
@@ -99,6 +108,15 @@ struct Shown {
     line: String,
     /// False when `line` says why there is none.
     live: bool,
+}
+
+/// Lyrics that are being given their times.
+struct Desk {
+    take: Take,
+    flow: Flow,
+    /// From lines, 0, to words, 1.
+    mode: Anim,
+    mode_drawn: f32,
 }
 
 /// What the search has brought.
@@ -146,6 +164,9 @@ struct State {
     old_cover: Option<Image>,
     flow: Flow,
     old_flow: Option<Flow>,
+    desk: Option<Desk>,
+    /// When the last tap was.
+    tapped: f64,
     /// The empty card before and after its colours change, and how far between.
     back_from: Rc<Image>,
     back_to: Rc<Image>,
@@ -281,7 +302,7 @@ impl Shown {
 /// What stands in the place of lyrics that are not there.
 fn empty(w: Words) -> Option<(&'static str, &'static str, &'static str)> {
     Some(match w {
-        Words::Here => return None,
+        Words::Here | Words::Untimed => return None,
         Words::Quiet => ("Play a song", "Any player works, and so does your browser.", ""),
         Words::Looking => ("Looking for lyrics", "", ""),
         Words::Missing => ("No lyrics found", "Search under another name, or paste your own.", "Find lyrics"),
@@ -356,7 +377,7 @@ impl State {
             hover: None, glow: Glow::default(), down: None, focus: None, motion: ui::motion(),
             held: None, beat: Anim::gliding(beat), beat_drawn: beat, before: 0.5, hidden: false, last: ui::now(),
             shown: Shown::default(), gone: None, swap: Anim::still(1.), swapped: 1., cover: None, old_cover: None,
-            flow: Flow::new(b, 1., &[], None), old_flow: None,
+            flow: Flow::new(b, 1., &[], None), old_flow: None, desk: None, tapped: 0.,
             back_from: none.clone(), back_to: none, back_t: Anim::still(1.), back_at: 0., tint: cfg.tint,
             field: Field::default(), asked: String::new(), caret: false, hits: vec![], hunt: Hunt::Idle, scroll: Scroll::default(),
             switches: vec![
@@ -383,6 +404,10 @@ impl State {
     fn build(&mut self) {
         self.flow = self.new_flow(&self.shown.now.lines, self.shown.now.on);
         self.old_flow = None;
+        if let Some(mut d) = self.desk.take() {
+            d.flow = self.desk_flow(&d.take);
+            self.desk = Some(d);
+        }
         self.cover = self.fit_cover();
         (self.gone, self.old_cover, self.slide) = (None, None, None);
         self.back_to = self.empty_card();
@@ -402,7 +427,16 @@ impl State {
     fn new_flow(&self, lines: &[Line], on: Option<usize>) -> Flow {
         let mut f = Flow::new(self.flow_at(), self.card.k, lines, on);
         f.song = self.moment();
-        f.set_by_word(self.cfg.words);
+        let loose = self.shown.now.words == Words::Untimed;
+        f.set_by_word(self.cfg.words && !loose);
+        f.set_kind(if loose { Kind::Loose } else { Kind::Sung });
+        f
+    }
+    fn desk_flow(&self, t: &Take) -> Flow {
+        let on = t.place(self.moment().0);
+        let mut f = Flow::new(self.r(20., 108., 360., 364.), self.card.k, t.texts(), on);
+        f.set_by_word(true);
+        f.set_kind(Kind::Tapped);
         f
     }
     fn fit_cover(&self) -> Option<Image> {
@@ -425,8 +459,22 @@ impl State {
     fn song_at(&self) -> Rect {
         self.r(12., 58., 376., 66.)
     }
-    fn flow_at(&self) -> Rect {
+    /// Where the lyrics go, or what is said about them.
+    fn stage_at(&self) -> Rect {
         self.r(20., 132., 360., 342.)
+    }
+    fn flow_at(&self) -> Rect {
+        // Leaves room for the buttons below.
+        self.r(20., 132., 360., if self.shown.now.words == Words::Untimed { 290. } else { 342. })
+    }
+    fn sync_at(&self) -> Rect {
+        if self.offers() { self.r(20., 432., 174., 36.) } else { self.r(100., 432., 200., 36.) }
+    }
+    fn mode_at(&self) -> Rect {
+        self.r(18., 62., 364., 34.)
+    }
+    fn tap_at(&self) -> Rect {
+        self.r(84., 562., 232., 60.)
     }
     fn time_at(&self) -> Rect {
         self.r(12., 480., 376., 24.)
@@ -447,11 +495,11 @@ impl State {
         self.r(100., 318., 200., 36.)
     }
     fn anyway_at(&self) -> Rect {
-        self.r(100., 362., 200., 36.)
+        if self.shown.now.words == Words::Untimed { self.r(206., 432., 174., 36.) } else { self.r(100., 362., 200., 36.) }
     }
     /// Whether to offer showing this song without lyrics.
-    fn offers(&self, w: Words) -> bool {
-        self.cfg.on && !self.cfg.always && matches!(w, Words::Missing | Words::Removed | Words::Offline)
+    fn offers(&self) -> bool {
+        self.cfg.on && !self.cfg.always && app::bare(&self.shown.now)
     }
     fn strip_at(&self) -> Rect {
         self.r(18., 562., 364., 60.)
@@ -490,22 +538,19 @@ impl State {
                 if empty(n.words).is_some_and(|e| !e.2.is_empty()) {
                     o.push((self.help_at(), Id::Help));
                 }
-                if self.offers(n.words) {
+                if n.words == Words::Untimed {
+                    o.push((self.sync_at(), Id::Sync));
+                }
+                if self.offers() {
                     o.push((self.anyway_at(), Id::Anyway));
                 }
-                if !self.shown.quiet() {
-                    if n.can.seek && n.song.secs > 0. {
-                        let (x, w) = self.time_bar();
-                        o.push((self.r(x, 481., w, 22.), Id::Time));
-                    }
-                    let keys = [(n.can.back, 123., 38., Id::Previous), (n.can.toggle, 179., 42., Id::Play), (n.can.next, 239., 38., Id::Next)];
-                    o.extend(keys.into_iter().filter(|b| b.0).map(|(_, x, w, id)| (self.r(x, 530. - w / 2., w, w), id)));
-                    if n.loud.is_some() {
-                        let (x, w) = self.loud_at();
-                        o.extend([(self.r(x - 36., 515., 30., 30.), Id::Mute), (self.r(x - 4., 519., w + 8., 22.), Id::Loud)]);
-                    }
-                }
+                self.player(&mut o);
                 o.push((self.strip_at(), Id::OnOff));
+            }
+            Page::Sync => {
+                o.push((self.mode_at(), Id::Mode));
+                self.player(&mut o);
+                o.extend([(self.r(18., 562., 58., 60.), Id::Undo), (self.tap_at(), Id::Tap), (self.r(324., 562., 58., 60.), Id::Done)]);
             }
             Page::Find => {
                 o.push((self.r(18., 58., 364., 42.), Id::Field));
@@ -517,8 +562,8 @@ impl State {
                 o.extend(seen.filter(|i| !i.0.empty()));
                 if !self.shown.quiet() {
                     o.push((self.r(296., 536., 72., 32.), Id::Paste));
-                    if self.shown.now.words == Words::Here {
-                        o.push((self.r(296., 585., 72., 32.), Id::Remove));
+                    if empty(self.shown.now.words).is_none() {
+                        o.extend([(self.r(216., 585., 72., 32.), Id::Sync), (self.r(296., 585., 72., 32.), Id::Remove)]);
                     }
                 }
             }
@@ -538,6 +583,24 @@ impl State {
         }
         o.extend([(self.r(266., 12., 34., 34.), Id::Find), (self.r(310., 12., 34., 34.), Id::Settings), (self.r(354., 12., 34., 34.), Id::Close)]);
         o
+    }
+
+    /// The player's buttons, as far as it has them.
+    fn player(&self, o: &mut Vec<(Rect, Id)>) {
+        let n = &self.shown.now;
+        if self.shown.quiet() {
+            return;
+        }
+        if n.can.seek && n.song.secs > 0. {
+            let (x, w) = self.time_bar();
+            o.push((self.r(x, 481., w, 22.), Id::Time));
+        }
+        let keys = [(n.can.back, 123., 38., Id::Previous), (n.can.toggle, 179., 42., Id::Play), (n.can.next, 239., 38., Id::Next)];
+        o.extend(keys.into_iter().filter(|b| b.0).map(|(_, x, w, id)| (self.r(x, 530. - w / 2., w, w), id)));
+        if n.loud.is_some() {
+            let (x, w) = self.loud_at();
+            o.extend([(self.r(x - 36., 515., 30., 30.), Id::Mute), (self.r(x - 4., 519., w + 8., 22.), Id::Loud)]);
+        }
     }
 
     fn at(&self, p: (i32, i32)) -> Option<Id> {
@@ -572,9 +635,9 @@ impl State {
             self.swap = if self.moves() { Anim::play(0., 1., now, 0.32) } else { Anim::still(1.) };
             self.swapped = self.swap.at(now);
             self.gone = Some(old).filter(|_| self.moves());
-            let parts = [self.song_at(), self.flow_at(), self.time_at(), self.keys_at(), self.strip_at()];
+            let parts = [self.song_at(), self.stage_at(), self.time_at(), self.keys_at(), self.strip_at()];
             self.card.f.touch(parts);
-            if self.page == Page::Find {
+            if self.page != Page::Now {
                 self.card.f.stale();
             }
         } else {
@@ -589,6 +652,12 @@ impl State {
             }
         }
         self.beat.go(self.shown.now.clock.playing as u8 as f32, now, if self.moves() { 0.22 } else { 0. });
+        // Another song needs its own times. Players may say nothing for a moment
+        // while they start a song again.
+        let left = |t: &Take| !self.shown.quiet() && (&t.song.title, &t.song.artist) != (&self.shown.now.song.title, &self.shown.now.song.artist);
+        if self.desk.as_ref().is_some_and(|d| left(&d.take)) {
+            self.go(Page::Now, OPEN.get());
+        }
         if other_cover || cfg.tint != self.tint {
             self.tint = cfg.tint;
             let next = self.empty_card();
@@ -599,10 +668,10 @@ impl State {
         }
         if cfg != self.cfg {
             if cfg.words != self.cfg.words {
-                self.flow.set_by_word(cfg.words);
+                self.flow.set_by_word(cfg.words && self.shown.now.words != Words::Untimed);
             }
             self.cfg = cfg;
-            self.card.f.touch([self.flow_at()]);
+            self.card.f.touch([self.stage_at()]);
             let c = &self.cfg;
             for (id, on) in [
                 (Id::OnOff, c.on), (Id::Pause, c.clear_on_pause), (Id::Title, c.title), (Id::Always, c.always), (Id::Tint, c.tint), (Id::Words, c.words),
@@ -633,7 +702,7 @@ impl State {
         self.finish_slide();
         let old = self.motion.then(|| self.layer());
         self.was = self.page;
-        self.back = page == Page::Now || (self.page == Page::Settings && page == Page::Find);
+        self.back = page == Page::Now || self.page == Page::Sync || (self.page == Page::Settings && page == Page::Find);
         self.set_page(page, h);
         if let Some(old) = old {
             self.slide = Some([old, self.layer()]);
@@ -658,6 +727,9 @@ impl State {
     fn set_page(&mut self, page: Page, h: HWND) {
         self.page = page;
         self.card.f.stale();
+        if let Some(d) = self.desk.take_if(|_| page != Page::Sync) {
+            app::keep(&d.take);
+        }
         (self.hover, self.down, self.focus) = (None, None, None);
         if page == Page::Find {
             // Something typed before stays, unless it was only the last song's name.
@@ -704,7 +776,7 @@ impl State {
     /// Sets the timers this page needs, and only those.
     fn timers(&self, h: HWND) {
         unsafe {
-            if self.page == Page::Now && self.shown.now.clock.playing {
+            if self.sings() && self.shown.now.clock.playing {
                 SetTimer(h, TIME, 125, None);
             } else {
                 KillTimer(h, TIME);
@@ -736,8 +808,26 @@ impl State {
             }
         }
         let on_now = self.page == Page::Now;
+        let song = self.moment();
+        if let Some(d) = &mut self.desk {
+            d.flow.song = song;
+            let on = d.take.place(song.0);
+            if let Some(i) = on {
+                d.flow.mark(i, d.take.marks(i));
+            }
+            d.flow.sing(on);
+            let r = d.flow.step(now, self.motion && !self.hidden);
+            d.flow.prepare();
+            self.card.f.touch([r]);
+            let mode = d.mode.at(now);
+            if mode != d.mode_drawn {
+                d.mode_drawn = mode;
+                let r = self.mode_at();
+                self.card.f.touch([r]);
+            }
+        }
         let moves = self.moves();
-        self.flow.song = self.moment();
+        self.flow.song = song;
         let flows = self.flow.step(now, moves).or(&self.old_flow.as_mut().map_or(Rect::default(), |f| f.step(now, moves)));
         self.flow.prepare();
         if self.old_flow.as_ref().is_some_and(|f| !f.moving()) {
@@ -750,15 +840,16 @@ impl State {
         let beat = self.beat.at(now);
         if beat != self.beat_drawn {
             self.beat_drawn = beat;
-            if on_now {
+            if self.sings() {
                 parts.push(self.keys_at());
+                parts.extend(self.desk.as_ref().map(|_| self.tap_at()));
             }
         }
         let swapped = self.swap.at(now);
         if swapped != self.swapped {
             self.swapped = swapped;
             if on_now {
-                parts.extend([self.song_at(), self.flow_at(), self.time_at()]);
+                parts.extend([self.song_at(), self.stage_at(), self.time_at()]);
             }
             if swapped == 1. {
                 (self.gone, self.old_cover) = (None, None);
@@ -806,6 +897,11 @@ impl State {
         self.card.f.touch(parts);
     }
 
+    /// Whether the page has the player's buttons.
+    fn sings(&self) -> bool {
+        matches!(self.page, Page::Now | Page::Sync)
+    }
+
     /// Whether anyone would see things move.
     fn moves(&self) -> bool {
         self.motion && !self.hidden
@@ -813,8 +909,10 @@ impl State {
 
     fn moving(&self) -> bool {
         let now = ui::now();
-        let on_now = self.page == Page::Now && (self.flow.moving() || self.old_flow.is_some() || self.swap.busy(now) || self.beat.busy(now));
+        let on_now = self.page == Page::Now && (self.flow.moving() || self.old_flow.is_some() || self.swap.busy(now));
         on_now
+            || self.sings() && self.beat.busy(now)
+            || self.desk.as_ref().is_some_and(|d| d.flow.moving() || d.mode.busy(now))
             || self.slide.is_some()
             || !Rc::ptr_eq(&self.back_from, &self.back_to)
             || self.glow.moving()
@@ -844,6 +942,12 @@ impl State {
             }
             Page::Find => s.draw(|c| self.find_page(c)),
             Page::Settings => s.draw(|c| self.settings_page(c)),
+            Page::Sync => {
+                self.sync_page(s);
+                if let Some(d) = &self.desk {
+                    d.flow.draw(s.px, s.at.w(), (s.at.l, s.at.t), s.area);
+                }
+            }
         }
     }
 
@@ -852,6 +956,7 @@ impl State {
             Page::Now => "Lyric Status",
             Page::Find => "Find lyrics",
             Page::Settings => "Settings",
+            Page::Sync => "Sync lyrics",
         }
     }
 
@@ -928,13 +1033,18 @@ impl State {
         let bare = |s: &Shown| empty(s.now.words).is_some();
         sheet.part(self.r(0., 50., 400., 82.), songs);
         if bare(&self.shown) || self.gone.as_ref().is_some_and(bare) {
-            sheet.part(self.flow_at(), songs);
+            sheet.part(self.stage_at(), songs);
         }
-
-        if !self.shown.quiet() {
-            sheet.part(self.time_at(), |c| self.time(c));
-            sheet.part(self.keys_at(), |c| self.keys(c));
+        if self.shown.now.words == Words::Untimed {
+            let r = self.r(0., 424., 400., 50.);
+            sheet.part(r, |c| {
+                self.wide_button(c, Id::Sync, "Sync with the song", self.sync_at(), true);
+                if self.offers() {
+                    self.wide_button(c, Id::Anyway, "Show on Discord", self.anyway_at(), false);
+                }
+            });
         }
+        self.controls(sheet);
         let s = &self.shown;
         let strip = self.strip_at();
         sheet.part(strip.grow(self.u(4.)), |c| {
@@ -944,6 +1054,83 @@ impl State {
             self.switch_at(c, Id::OnOff, 592.);
             self.ring(c, Id::OnOff, strip, 11.);
         });
+    }
+
+    /// The time and the player's buttons.
+    fn controls(&self, sheet: &mut Sheet) {
+        if !self.shown.quiet() {
+            sheet.part(self.time_at(), |c| self.time(c));
+            sheet.part(self.keys_at(), |c| self.keys(c));
+        }
+    }
+
+    fn wide_button(&self, c: &Canvas, id: Id, text: &str, r: Rect, main: bool) {
+        let k = self.card.k;
+        card::big_button(c, text, r, main, self.glow.level(r), self.down == Some(id), k * 0.95);
+        self.ring(c, id, r, 12.);
+    }
+
+    fn sync_page(&self, sheet: &mut Sheet) {
+        let k = self.card.k;
+        let Some(d) = &self.desk else { return };
+        let track = self.mode_at();
+        sheet.part(track.grow(self.u(4.)), |c| {
+            c.round(track, 11. * k, 0x990E_0F12, HAIR);
+            let half = |x: f32| self.r(21. + x, 65., 179., 28.);
+            let t = d.mode_drawn;
+            ui::tabs(c, [half(0.), half(179.)], ["Line by line", "Word by word"], (t, t * (1. - t) * 40. * k), 8. * k, 13. * k, k);
+            self.ring(c, Id::Mode, track, 8.);
+        });
+        self.controls(sheet);
+        sheet.part(self.r(12., 556., 376., 74.), |c| {
+            for (r, id) in self.items() {
+                let icon = match id {
+                    Id::Undo => Icon::Undo,
+                    Id::Done => Icon::Check,
+                    _ => continue,
+                };
+                let hot = self.glow.level(r);
+                let r2 = if self.down == Some(id) { r.grow(-(k.round() as i32)) } else { r };
+                c.round(r2, 14. * k, ui::mix(0x14FF_FFFF, 0x2AFF_FFFF, hot), 0);
+                c.round_edge(r2, 14. * k, 0x2EFF_FFFF, 0x12FF_FFFF);
+                let n = 21. * k;
+                c.icon(icon, (r.l + r.r) as f32 / 2. - n / 2., (r.t + r.b) as f32 / 2. - n / 2., n, ui::mix(SOFT, 0xFFFF_FFFF, hot));
+                self.ring(c, id, r, 14.);
+            }
+            let plays = self.shown.now.clock.playing;
+            let (what, how) = match (plays, d.take.by_word) {
+                (false, _) => ("Play", "Then tap along with the singing"),
+                (_, false) => ("Tap", "or press Space as each line starts"),
+                (_, true) => ("Tap", "or press Space as each word starts"),
+            };
+            let r = self.tap_at();
+            let hot = self.glow.level(r);
+            let r2 = if self.down == Some(Id::Tap) { r.grow(-self.u(2.)) } else { r };
+            c.round(r2.shift(0, self.u(2.)), 15. * k, 0x4D00_0000, 0);
+            c.round(r2, 15. * k, ui::mix(0xFFE9_E9ED, 0xFFFF_FFFF, hot), 0);
+            c.label(what, Rect { t: r.t + self.u(9.), b: r.t + self.u(33.), ..r }, 16. * k, true, ui::INK, Align::Center);
+            c.label(how, Rect { t: r.t + self.u(32.), b: r.t + self.u(50.), ..r }, 12. * k, false, 0xB3000000 | ui::INK & 0xFF_FFFF, Align::Center);
+            self.ring(c, Id::Tap, r, 15.);
+        });
+    }
+
+    /// Marks the line or word that begins now. Paused, it starts the music instead.
+    fn tap(&mut self, h: HWND) -> After {
+        if !self.shown.now.clock.playing {
+            return after(app::play_or_pause);
+        }
+        let ms = self.moment().0;
+        self.tapped = ui::now();
+        if self.desk.as_mut().is_some_and(|d| d.take.tap(ms)) {
+            self.go(Page::Now, h);
+        }
+        None
+    }
+
+    fn undo(&mut self) -> After {
+        let was = self.desk.as_mut()?.take.undo()?;
+        // Back to just before it, to try again.
+        self.shown.now.can.seek.then(|| Box::new(move || app::seek(was as f64 - 2500.)) as Box<dyn FnOnce()>)
     }
 
     /// How much the mouse is on something, or has hold of it.
@@ -1106,11 +1293,10 @@ impl State {
             let old = self.gone.as_ref().is_some_and(|g| std::ptr::eq(g, s));
             let both = [
                 (Id::Help, button, self.help_at(), true, !button.is_empty()),
-                (Id::Anyway, "Show on Discord anyway", self.anyway_at(), false, self.offers(s.now.words)),
+                (Id::Anyway, "Show on Discord anyway", self.anyway_at(), false, self.offers()),
             ];
             for (id, text, r, main, _) in both.into_iter().filter(|b| b.4 && !old) {
-                card::big_button(c, text, r, main, self.glow.level(r), self.down == Some(id), k * 0.95);
-                self.ring(c, id, r, 12.);
+                self.wide_button(c, id, text, r, main);
             }
         }
     }
@@ -1179,9 +1365,10 @@ impl State {
         let about = if quiet { "Play the song first" } else { "Copy them anywhere, with or without times" };
         self.row(c, 524., 56., "Paste lyrics", about);
         c.fill(Rect::xywh(self.u(32.), self.u(579.), self.u(336.), 1), 0x12FF_FFFF);
-        let here = self.shown.now.words == Words::Here;
+        let here = empty(self.shown.now.words).is_none();
         self.row(c, 579., 43., if here { "Lyrics for this song" } else { "No lyrics for this song" }, "");
         self.small_button(c, Id::Paste, "Paste");
+        self.small_button(c, Id::Sync, "Sync");
         self.small_button(c, Id::Remove, "Remove");
     }
 
@@ -1303,6 +1490,16 @@ fn press(s: &mut State, h: HWND, id: Id) -> After {
         Id::Help if s.shown.now.words == Words::Missing => s.go(Page::Find, h),
         Id::Help => return after(app::search_again),
         Id::Anyway => return after(|| app::change(|c| c.always = true)),
+        Id::Sync => return after(sync),
+        Id::Mode => {
+            if let Some(d) = &mut s.desk {
+                d.take.by_word = !d.take.by_word;
+                d.mode.go(d.take.by_word as u8 as f32, ui::now(), if s.motion { 0.36 } else { 0. });
+            }
+        }
+        Id::Undo => return s.undo(),
+        Id::Tap => return s.tap(h),
+        Id::Done => s.go(Page::Now, h),
         Id::Play => return after(app::play_or_pause),
         Id::Previous => return after(|| app::skip(false)),
         Id::Next => return after(|| app::skip(true)),
@@ -1372,6 +1569,18 @@ fn press(s: &mut State, h: HWND, id: Id) -> After {
         Id::Field | Id::Bar | Id::Time | Id::Loud => {}
     }
     None
+}
+
+/// Opens the page where lyrics get their times.
+fn sync() {
+    let (h, take) = (OPEN.get(), app::take());
+    let (Some(s), Some(take)) = (state(), take) else { return };
+    let mut flow = s.desk_flow(&take);
+    flow.song = s.moment();
+    s.desk = Some(Desk { take, flow, mode: Anim::gliding(0.), mode_drawn: 0. });
+    s.go(Page::Sync, h);
+    s.card.f.stale();
+    present(h);
 }
 
 fn all_lines(lines: &[Line]) -> String {
@@ -1449,22 +1658,39 @@ fn entries(s: &State, p: (i32, i32)) -> Vec<Entry> {
             v.push(app::switch_entry());
             return v;
         }
-        (Page::Now, _) if n.words == Words::Here && s.flow_at().has(p) => {
+        (Page::Sync, _) => {
+            v.push(Entry::new(Icon::Undo, "Take back the last tap", || {
+                if let Some(f) = state().and_then(|s| s.undo()) {
+                    f();
+                }
+                refresh();
+            }).keys("Backspace"));
+            v.push(Entry::new(Icon::Check, "Save and go back", || open(Page::Now)).keys("Esc"));
+            v.push(Entry::new(Icon::Close, "Go back without saving", || {
+                if let Some(d) = state().and_then(|s| s.desk.as_mut()) {
+                    d.take.forget();
+                }
+                open(Page::Now);
+            }).split());
+            return v;
+        }
+        (Page::Now, _) if empty(n.words).is_none() && s.flow_at().has(p) => {
             if let Some(i) = s.flow.line_at(p) {
                 let at = n.lines[i].at as f64;
-                if n.can.seek {
+                if n.can.seek && n.words == Words::Here {
                     v.push(Entry::new(Icon::Play, "Play from here", move || app::seek(at)));
                 }
                 v.push(copy("Copy line", n.lines[i].text.clone()));
             }
             v.push(copy("Copy all lyrics", all_lines(&n.lines)));
+            v.push(Entry::new(Icon::Wave, if n.words == Words::Here { "Sync again by tapping" } else { "Sync with the song" }, sync));
             v.push(Entry::new(Icon::Find, "Find other lyrics", || open(Page::Find)).split());
             v.push(Entry::new(Icon::Trash, "Remove lyrics", app::remove_lyrics));
             return v;
         }
         _ => {}
     }
-    if s.page == Page::Now && n.can.toggle {
+    if s.sings() && n.can.toggle {
         v.push(app::play_entry());
         if n.can.next {
             v.push(Entry::new(Icon::Next, "Next song", || app::skip(true)));
@@ -1649,6 +1875,8 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                     SetCapture(h);
                     then = s.hold(id, p.0);
                 }
+                // At once, so it is on the beat.
+                Some(Id::Tap) => then = s.tap(h),
                 _ => {}
             }
             s.timers(h);
@@ -1669,7 +1897,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                 }
             } else if matches!(down, Some(Id::Field | Id::Bar)) {
                 ReleaseCapture();
-            } else if let Some(id) = down.filter(|d| on == Some(*d)) {
+            } else if let Some(id) = down.filter(|d| on == Some(*d) && *d != Id::Tap) {
                 then = press(s, h, id);
             }
         }
@@ -1712,18 +1940,27 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                 VK_UP | VK_DOWN if s.page == Page::Now => {
                     s.flow.look(if vk == VK_UP { -48. } else { 48. } * s.card.k, ui::now());
                 }
-                VK_LEFT | VK_RIGHT if s.page == Page::Now => {
+                VK_LEFT | VK_RIGHT if s.sings() && s.focus != Some(Id::Mode) => {
                     then = s.nudge(s.focus.filter(|f| *f == Id::Loud).unwrap_or(Id::Time), vk == VK_RIGHT);
                 }
-                VK_LEFT | VK_RIGHT if s.focus == Some(Id::Way) && !again => then = press(s, h, Id::Way),
+                VK_LEFT | VK_RIGHT if matches!(s.focus, Some(Id::Way | Id::Mode)) && !again => then = s.focus.and_then(|f| press(s, h, f)),
                 // Holding any of these down counts once.
                 _ if again => return 0,
+                VK_SPACE if s.page == Page::Sync => {
+                    s.down = Some(Id::Tap);
+                    then = s.tap(h);
+                }
+                VK_BACK if s.page == Page::Sync => {
+                    s.down = Some(Id::Undo);
+                    then = s.undo();
+                }
                 VK_ESCAPE if s.page == Page::Now => s.card.f.leave(),
                 VK_ESCAPE => s.go(Page::Now, h),
                 VK_RETURN if in_field => s.search(),
                 VK_RETURN | VK_SPACE if !in_field => {
                     let play = Id::Play;
-                    let free = vk == VK_SPACE && s.page == Page::Now && s.shown.now.can.toggle;
+                    // One tap too many at the end of a song should not pause it.
+                    let free = vk == VK_SPACE && s.page == Page::Now && s.shown.now.can.toggle && ui::now() - s.tapped > 2.;
                     let Some(id) = s.focus.or(free.then_some(play)) else { return 0 };
                     then = press(s, h, id);
                 }
@@ -1732,6 +1969,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             }
             s.timers(h);
         }
+        WM_KEYUP if s.page == Page::Sync && matches!((w as u16, s.down), (VK_SPACE, Some(Id::Tap)) | (VK_BACK, Some(Id::Undo))) => s.down = None,
         WM_IME_STARTCOMPOSITION if s.focus == Some(Id::Field) => {
             let at = s.card.f.blank.at;
             s.field.place_ime(h, (at.l, at.t));
@@ -1750,6 +1988,9 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
         WM_SIZE => {}
         WM_CLOSE => s.card.f.leave(),
         WM_NCDESTROY => {
+            if let Some(d) = s.desk.take() {
+                app::keep(&d.take);
+            }
             OPEN.set(null_mut());
             drop(win::take::<State>(h));
             app::rest_soon();
@@ -1801,6 +2042,29 @@ mod tests {
             can: media::Can { toggle: true, next: true, back: true, seek: true }, loud: Some(0.6), words: Words::Here,
             on: lrc::at(&lines, 30_000.), lines: Rc::new(lines), discord: None,
         }
+    }
+
+    /// The same song, before anyone gave it its times.
+    fn untimed(persian: bool) -> Now {
+        let mut n = song(persian);
+        let mut lines: Vec<Line> = n.lines.iter().filter(|l| l.text != lrc::BREAK).map(|l| Line { at: lrc::LATER, ..l.clone() }).collect();
+        crate::words::spread(&mut lines, 208_000);
+        (n.on, n.words, n.lines) = (lrc::at(&lines, 30_000.), Words::Untimed, lines.into());
+        n
+    }
+
+    /// Opens the page for giving them, with a few taps done.
+    fn tapping(s: &mut State, by_word: bool) {
+        let lines: Vec<Line> = s.shown.now.lines.iter().map(|l| Line { at: lrc::LATER, ..l.clone() }).collect();
+        let mut take = Take::new(s.shown.now.song.clone(), &lines);
+        take.by_word = by_word;
+        for ms in [21_000., 23_000., 25_000., 26_000., 27_000., 27_500., 28_000., 28_500.].into_iter().take(if by_word { 8 } else { 3 }) {
+            take.tap(ms);
+        }
+        let flow = s.desk_flow(&take);
+        let t = by_word as u8 as f32;
+        s.desk = Some(Desk { take, flow, mode: Anim::gliding(t), mode_drawn: t });
+        s.go(Page::Sync, null_mut());
     }
 
     fn shown(n: &Now) -> Shown {
@@ -1880,6 +2144,18 @@ mod tests {
             s.held = Some((Id::Time, 0.4));
             save(&mut s, name);
         }
+        for (persian, k, always) in [(false, 1., false), (true, 1.5, true)] {
+            let n = untimed(persian);
+            let mut s = window(&n, k);
+            s.take(shown(&n), config::Config { always, ..Default::default() });
+            save(&mut s, &format!("untimed-{k}"));
+            tapping(&mut s, persian);
+            s.beat = Anim::still(1.);
+            s.shown.now.clock.playing = true;
+            s.motion = false;
+            save(&mut s, &format!("sync-{k}"));
+            s.shown.now.clock.playing = false;
+        }
         let mut s = window(&song(true), 1.);
         save(&mut s, "now-fa");
         s.motion = false;
@@ -1934,6 +2210,19 @@ mod tests {
         s.go(Page::Now, null_mut());
         check(&mut s);
         s.flow.look(120., ui::now());
+        check(&mut s);
+        s.take(shown(&untimed(true)), config::Config::default());
+        check(&mut s);
+        tapping(&mut s, true);
+        check(&mut s);
+        press(&mut s, null_mut(), Id::Mode);
+        s.hover = Some(Id::Tap);
+        s.desk.as_mut().unwrap().take.tap(29_800.);
+        check(&mut s);
+        assert_eq!(s.desk.as_ref().unwrap().take.last(), Some(29_800));
+        // The next song has other words, so this page makes way.
+        s.take(shown(&song(false)), config::Config::default());
+        assert!(s.page == Page::Now && s.desk.is_none());
         check(&mut s);
         s.take(snapshot(&Now::default()), config::Config::default());
         check(&mut s);

@@ -30,6 +30,7 @@ mod secret;
 mod setup;
 mod sound;
 mod store;
+mod sync;
 mod ui;
 mod view;
 mod win;

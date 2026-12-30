@@ -177,9 +177,10 @@ pub fn rank(song: &Song, mut all: Vec<Found>) -> Vec<Found> {
     all
 }
 
-/// The lyrics to use without asking, if any fit well enough.
+/// The lyrics to use without asking, if any fit well enough. Those with times win.
 pub fn best(song: &Song, all: Vec<Found>) -> Option<Found> {
-    rank(song, all).into_iter().find(|f| f.synced.is_some() && score(song, f).1)
+    let fit: Vec<Found> = rank(song, all).into_iter().filter(|f| score(song, f).1).collect();
+    fit.iter().find(|f| f.synced.is_some()).or(fit.iter().find(|f| f.plain.is_some())).cloned()
 }
 
 #[cfg(test)]
@@ -276,12 +277,18 @@ mod tests {
             ("their name in the title", found(1, "Someone - Glow", "Someone", 212., true)),
             ("a longer title", found(1, "Halo Again", "Someone", 210., true)),
             ("part of a word", found(1, "Halogen", "Someone", 200., true)),
-            ("no times", found(1, "Halo", "Someone", 200., false)),
             ("no names at all", found(1, "", "", 200., true)),
         ] {
             assert_eq!(pick(&s, &[f]), None, "{why}");
         }
         assert_eq!(pick(&s, &[]), None);
+    }
+
+    #[test]
+    fn lyrics_without_times_are_the_last_resort() {
+        let s = song("Halo", "Someone", 200.);
+        let (plain, timed) = (found(1, "Halo", "Someone", 200., false), found(2, "Halo (Live)", "Someone", 201., true));
+        assert_eq!((pick(&s, &[plain.clone()]), pick(&s, &[plain, timed])), (Some(1), Some(2)));
     }
 
     #[test]

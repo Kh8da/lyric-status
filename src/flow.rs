@@ -10,12 +10,25 @@ const GAP: f32 = 13.;
 const SMALL: f32 = 0.94;
 /// Where the line being sung rests, from the top.
 const REST: f32 = 0.4;
+/// The same for lines that are only there to read, which start near the top.
+const READ: f32 = 0.15;
 /// How long a glance ahead lasts before it goes back.
 const GLANCE: f64 = 3.;
 /// How bright the words still to come are, in the line being sung.
 const AHEAD: f32 = 0.42;
 /// How soft the edge of the light is as it moves over the words, at 100%.
 const SOFT: f32 = 16.;
+
+/// What the lines are there for.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum Kind {
+    #[default]
+    Sung,
+    /// Nobody knows their times, so none of them stands out.
+    Loose,
+    /// They are being given their times, so the next one matters most.
+    Tapped,
+}
 
 struct Verse {
     text: String,
@@ -52,6 +65,7 @@ pub struct Flow {
     /// Where it was when it was drawn last, and how far lines have changed since.
     drawn: f32,
     faded: f32,
+    pub kind: Kind,
     /// Lights up the words one by one.
     pub by_word: bool,
     /// Where in the song it is, in milliseconds, and whether it plays.
@@ -112,7 +126,7 @@ impl Flow {
             y += high + (GAP * k).round();
             v
         }).collect();
-        let mut f = Self { at, k, list, on, y: Spring::default(), drawn: 0., faded: 0., by_word: false, song: (0., false), beats: vec![], lit: None, singing: false, away: 0., until: 0., last: 0., busy: true, leaving: false };
+        let mut f = Self { at, k, list, on, y: Spring::default(), drawn: 0., faded: 0., kind: Kind::Sung, by_word: false, song: (0., false), beats: vec![], lit: None, singing: false, away: 0., until: 0., last: 0., busy: true, leaving: false };
         f.settle();
         f
     }
@@ -128,6 +142,22 @@ impl Flow {
         self.by_word = on;
         self.find_beats();
         self.busy = true;
+    }
+
+    /// Shows lines of another kind than those that are sung.
+    pub fn set_kind(&mut self, kind: Kind) {
+        self.kind = kind;
+        self.settle();
+    }
+
+    /// Changes when the words of a line are sung.
+    pub fn mark(&mut self, i: usize, marks: Vec<(u32, usize)>) {
+        let new = self.list.get(i).is_some_and(|v| v.marks != marks);
+        if new {
+            self.list[i].marks = marks;
+            self.find_beats();
+            self.busy = true;
+        }
     }
 
     /// Works out when the light passes each stretch of the line being sung.
@@ -208,14 +238,24 @@ impl Flow {
     }
 
     fn goal(&self) -> f32 {
-        let last = self.list.last().map_or(0., |v| v.mid);
-        (self.mid(self.on) + self.away).clamp(self.mid(None).min(last), last).round()
+        let first = self.mid(None);
+        let last = self.list.last().map_or(0., |v| match self.kind {
+            // The page stays full to the end.
+            Kind::Loose => (v.mid + v.high / 2. - self.at.h() as f32 * (1. - READ - 0.16)).max(first),
+            _ => v.mid,
+        });
+        (self.mid(self.on) + self.away).clamp(first.min(last), last).round()
     }
 
     fn rest(&self, i: usize) -> (f32, f32) {
         let d = i as i32 - self.on.map_or(-1, |o| o as i32);
         if self.leaving {
             return (0., self.list[i].k);
+        }
+        match (self.kind, d) {
+            (Kind::Loose, _) => return (0.8, SMALL),
+            (Kind::Tapped, 1) => return (0.66, SMALL),
+            _ => {}
         }
         // While looking around, every line can be read.
         let a = if self.away != 0. { level(d).max(0.5) } else { level(d) };
@@ -225,7 +265,8 @@ impl Flow {
     /// Another line is being sung.
     pub fn sing(&mut self, on: Option<usize>) {
         if on != self.on {
-            if self.away != 0. {
+            // Where the times are made up, it moves on from wherever someone has scrolled to.
+            if self.away != 0. && self.kind != Kind::Loose {
                 // Keeps looking at the same words.
                 self.away += self.mid(self.on) - self.mid(on);
             }
@@ -246,15 +287,17 @@ impl Flow {
 
     /// When a glance ends, if there is one.
     pub fn ends(&self) -> Option<f64> {
-        (self.away != 0.).then_some(self.until)
+        (self.away != 0. && self.kind != Kind::Loose).then_some(self.until)
     }
 
     /// Moves the light over the words. True when that can be seen.
     fn light(&mut self, motion: bool) -> bool {
         let last = self.beats.last().map_or(0., |b| b.to);
+        // How far the tapping has got has to show, even without motion.
+        let shows = (motion || self.kind == Kind::Tapped) && !self.beats.is_empty();
         let (ms, plays) = self.song;
         self.singing = motion && plays && !self.beats.is_empty() && ms < last;
-        let new = (motion && !self.beats.is_empty()).then_some(ms);
+        let new = shows.then_some(ms);
         let seen = match (self.lit, new) {
             (Some(a), Some(b)) => {
                 let (a, b) = (self.passed(a), self.passed(b));
@@ -286,7 +329,7 @@ impl Flow {
     }
 
     fn moved(&mut self, now: f64, motion: bool) -> bool {
-        if self.away != 0. && now >= self.until {
+        if self.ends().is_some_and(|t| now >= t) {
             self.away = 0.;
             self.busy = true;
         }
@@ -335,7 +378,7 @@ impl Flow {
 
     /// Where line `i` is now: its middle on the window.
     fn place(&self, i: usize) -> f32 {
-        self.at.t as f32 + (self.at.h() as f32 * REST).round() + self.list[i].mid - self.drawn
+        self.at.t as f32 + (self.at.h() as f32 * if self.kind == Kind::Loose { READ } else { REST }).round() + self.list[i].mid - self.drawn
     }
 
     /// The line at a point.
@@ -372,7 +415,8 @@ impl Flow {
         // Fades out towards the top and the bottom.
         let edge = |y: i32| {
             let t = (y - self.at.t) as f32 / self.at.h() as f32;
-            (t / 0.22).min((1. - t) / 0.34).clamp(0., 1.)
+            let (top, bottom) = if self.kind == Kind::Loose { (0.07, 0.16) } else { (0.22, 0.34) };
+            (t / top).min((1. - t) / bottom).clamp(0., 1.)
         };
         let rows = self.lit.map(|ms| self.rows(ms)).unwrap_or_default();
         for (i, v) in self.list.iter().enumerate() {
@@ -469,6 +513,28 @@ mod tests {
             assert!(most < 340. / hz as f32, "{most} pixels in one frame at {hz} Hz");
             assert_eq!((f.list[4].a, f.list[4].k, f.list[3].a, f.list[5].a), (1., 1., 0.2, 0.42));
         }
+    }
+
+    #[test]
+    fn lyrics_to_read_fill_the_page_and_stay_where_they_are_put() {
+        let mut f = Flow::new(Rect::xywh(20, 132, 360, 290), 1., &song(30), Some(3));
+        f.set_kind(Kind::Loose);
+        let mut now = 10.;
+        run(&mut f, &mut now, 0.1, 60.);
+        f.look(100., now);
+        run(&mut f, &mut now, 6., 60.);
+        assert!(f.away == 100. && f.ends().is_none());
+        f.sing(Some(29));
+        run(&mut f, &mut now, 2., 60.);
+        let low = f.place(29) + f.list[29].high / 2.;
+        assert!((330. ..422.).contains(&low), "the last line is at the bottom: {low}");
+        let mut short = Flow::new(Rect::xywh(20, 132, 360, 290), 1., &song(2), Some(1));
+        let top = |f: &Flow| f.place(0);
+        short.set_kind(Kind::Loose);
+        let before = top(&short);
+        short.sing(None);
+        run(&mut short, &mut now, 2., 60.);
+        assert_eq!(before, top(&short), "nothing to scroll");
     }
 
     #[test]

@@ -20,7 +20,19 @@ You can also play, pause, skip, jump around in the song and change the player's 
 
 **Custom status** puts the line in your own status text and needs your Discord token. Discord's rules forbid this kind of automation, and it can get your account banned. It's off unless you turn it on. When you pause the song or quit the app, your old status comes back.
 
-Songs without lyrics stay off your profile. Turn on **Show songs without lyrics** in the settings if you want them there anyway.
+Songs without lyrics, or whose lyrics have no times, stay off your profile. Turn on **Show songs without lyrics** in the settings if you want them there anyway. Videos and web pages that don't name an artist still stay off.
+
+## Syncing lyrics yourself
+
+Some lyrics come without times, so the app can show them but doesn't know which line is being sung. You can add the times by tapping along:
+
+1. If the song has no lyrics yet, copy them from anywhere. Press the magnifying glass, then **Paste**.
+2. Press **Sync with the song**. It starts again from the beginning if your player allows that.
+3. Press Space as each line starts. To time every word, switch to **Word by word** first and press Space on each word.
+
+Backspace takes back your last tap. If you stop halfway, your taps are kept and you can carry on later. To redo lyrics that already have times, right-click them and choose **Sync again by tapping**.
+
+The result is an ordinary `.lrc` file in the app's `lyrics` folder, and the app uses it every time you play that song.
 
 ## Word by word (beta)
 

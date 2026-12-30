@@ -1,7 +1,7 @@
 //! When each word of a line is sung: as LRCLib knows it, or as good a guess as
 //! the times of the lines allow.
 
-use crate::{json::Json, lrc::{Line, BREAK}};
+use crate::{json::Json, lrc::{Line, BREAK, LATER}};
 
 /// The longest a guess lets one letter last, and the shortest, in milliseconds.
 const SLOW: f32 = 230.;
@@ -78,7 +78,7 @@ pub fn read(file: &str) -> Vec<Line> {
         let at = l.from.unwrap_or(0);
         let said: String = words.iter().map(|w| w.text.as_str()).collect();
         let text = if words.is_empty() || l.text.contains(' ') || !said.contains(' ') { flat(&l.text) } else { flat(&said) };
-        if text.is_empty() {
+        if text.is_empty() || text == BREAK {
             out.push(Line { at, text: BREAK.into(), ..Default::default() });
             continue;
         }
@@ -125,7 +125,7 @@ pub fn sound(marks: &[(u32, usize)]) -> bool {
 
 /// Where each word begins. Chinese and Japanese have no spaces between theirs, so
 /// every sign counts as one.
-fn starts(text: &str) -> Vec<usize> {
+pub fn starts(text: &str) -> Vec<usize> {
     let sign = |c: char| matches!(c as u32, 0x3040..=0x30FF | 0x3400..=0x9FFF | 0xF900..=0xFAFF);
     let mut before = ' ';
     text.char_indices().filter(|(_, c)| {
@@ -140,12 +140,31 @@ fn weight(word: &str) -> f32 {
     1.5 + word.chars().filter(|c| c.is_alphanumeric()).count() as f32
 }
 
+/// The same for a whole line.
+fn heavy(l: &Line) -> f32 {
+    let from = starts(&l.text);
+    from.iter().zip(from.iter().skip(1).chain([&l.text.len()])).map(|(a, b)| weight(&l.text[*a..*b])).sum()
+}
+
+/// Puts lines that have no time yet about where they may be, to scroll by. That is
+/// far too rough to show anyone else. `all` is the length of the song.
+pub fn spread(lines: &mut [Line], all: u32) {
+    let Some(n) = lines.iter().position(|l| l.at == LATER) else { return };
+    let (from, count) = (n.checked_sub(1).map_or(all / 16, |i| lines[i].at + 3000) as f32, (lines.len() - n) as f32);
+    let to = (all as f32 * 0.95).max(from + count * if all > 0 { 500. } else { 3000. });
+    let sum: f32 = lines[n..].iter().map(heavy).sum();
+    let mut done = 0.;
+    for l in &mut lines[n..] {
+        l.at = (from + (to - from) * done / sum.max(1.)) as u32;
+        done += heavy(l);
+    }
+}
+
 /// Gives every line without word times a guess at them. `all` is the length of the
 /// song in milliseconds, or 0.
 pub fn guess(lines: &mut [Line], all: u32) {
     let n = lines.len();
     let next: Vec<u32> = (0..n).map(|i| lines.get(i + 1).map_or(all, |l| l.at)).collect();
-    let heavy = |l: &Line| starts(&l.text).iter().zip(starts(&l.text).iter().skip(1).chain([&l.text.len()])).map(|(a, b)| weight(&l.text[*a..*b])).sum::<f32>();
     // How fast this song is sung, going by its quicker lines: the others rest at the end.
     let mut paces: Vec<f32> = lines.iter().zip(&next).filter(|(l, n)| l.text != BREAK && **n > l.at).map(|(l, n)| (n - l.at) as f32 / heavy(l).max(1.)).collect();
     paces.sort_by(f32::total_cmp);
@@ -218,6 +237,24 @@ mod tests {
         assert!(read("").is_empty() && read("lines:\nplain: x").is_empty() && read("lines:\n- text: x\n  start_ms: no").is_empty());
         // Kept in an ordinary .lrc file without losing anything.
         assert_eq!(lrc::synced(&lrc::write(&l)), l);
+    }
+
+    #[test]
+    fn a_note_with_word_times_is_only_a_break() {
+        let l = read("lines:\n- text: ♪\n  start_ms: 1000\n  end_ms: 2000\n  words:\n  - text: ♪\n    start_ms: 1200\n    end_ms: 1900\n");
+        assert!(l[0].text == BREAK && l[0].marks.is_empty());
+        // Not even marks in the wrong place may stop it from being saved.
+        assert_eq!(lrc::write(&[Line { at: 1000, text: BREAK.into(), marks: vec![(1200, 0), (1900, 3)] }]), "[00:01.000] \r\n");
+    }
+
+    #[test]
+    fn lines_without_times_fill_the_rest_of_the_song() {
+        for (text, all) in [("a b\nc\nd e f", 200_000), ("[00:30]a\nb\nc", 200_000), ("[03:19]a\nb\nc", 200_000), ("a\nb", 0)] {
+            let mut l = lrc::kept(text);
+            spread(&mut l, all);
+            assert!(l.windows(2).all(|w| w[0].at < w[1].at) && l.iter().all(|l| l.at != LATER), "{l:?}");
+        }
+        spread(&mut [], 5);
     }
 
     #[test]

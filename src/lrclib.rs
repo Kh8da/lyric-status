@@ -66,17 +66,20 @@ pub fn worth_asking(song: &Song) -> bool {
 pub fn find(song: &Song) -> Result<Option<Found>, Trouble> {
     let host = Host::new("lrclib.net").ok_or(Trouble::Offline)?;
     let mut all: Vec<Found> = vec![];
+    let mut best = None;
     for q in queries(song) {
         for f in ask(&host, &q)? {
             if all.iter().all(|a| a.id != f.id) {
                 all.push(f);
             }
         }
-        if let Some(f) = matching::best(song, all.clone()) {
-            return Ok(Some(f));
+        best = matching::best(song, all.clone());
+        // Another spelling of the name may have the times.
+        if best.as_ref().is_some_and(|f| f.synced.is_some()) {
+            break;
         }
     }
-    Ok(None)
+    Ok(best)
 }
 
 /// Everything LRCLib has for some words, the best fit for `song` first.
