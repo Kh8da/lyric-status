@@ -30,7 +30,7 @@
 
 The dashboard in a browser while Spotify is playing:
 
-<img width="1914" height="939" alt="image" src="https://github.com/user-attachments/assets/65f3ec77-2987-49d1-91cf-214ab76c495a" />
+<img width="1914" height="939" alt="The Lyric Status dashboard showing the current song and lyric" src="docs/dashboard.png" />
 
 
 ## Requirements
