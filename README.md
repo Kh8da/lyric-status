@@ -6,7 +6,7 @@ It's one small Windows program, about 1 MB, and there's nothing else to install.
 </p>
 
 <p align="center">
-<a href="https://bunq.me/pouvid?description=Donate"><img src="docs/donate.webp" height="52" alt="Donate"></a>
+<a href="https://bunq.me/pouvid?description=Donate"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/donate-dark.svg"><img src="docs/donate-light.svg" width="148" height="46" alt="Donate"></picture></a>
 </p>
 
 ## Word by word
@@ -120,7 +120,7 @@ Songs without lyrics, or whose lyrics have no times, stay off your profile. Turn
 Version 1 ran on Node.js and opened in the browser. It's still here under the [v1.0.0 tag](https://github.com/Kh8da/lyric-status/tree/v1.0.0).
 
 <p align="center">
-<a href="https://bunq.me/pouvid?description=Donate"><img src="docs/donate.webp" height="52" alt="Donate"></a>
+<a href="https://bunq.me/pouvid?description=Donate"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/donate-dark.svg"><img src="docs/donate-light.svg" width="148" height="46" alt="Donate"></picture></a>
 </p>
 
 <p align="center">Made by <a href="https://kh8da.com">Kh8da</a>. MIT License. The songs and covers in the pictures belong to their owners.</p>

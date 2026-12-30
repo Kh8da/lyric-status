@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="148" height="46" viewBox="0 0 148 46" role="img" aria-label="Donate">
+  <defs>
+    <linearGradient id="face" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3A3C43"/><stop offset="1" stop-color="#17181B"/></linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF" stop-opacity="0.38"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0.08"/></linearGradient>
+  </defs>
+  <rect x="2" y="4" width="144" height="41" rx="13" fill="#000" fill-opacity=".16"/>
+  <rect x="2" y="2" width="144" height="41" rx="13" fill="url(#face)"/>
+  <rect x="2.5" y="2.5" width="143" height="40" rx="12.5" fill="none" stroke="url(#edge)"/>
+  <path transform="translate(30 11.5) scale(.92)" d="M12 20.3 C4.6 15.2 2.8 11.6 2.8 8.7 A4.9 4.9 0 0 1 12 6.6 A4.9 4.9 0 0 1 21.2 8.7 C21.2 11.6 19.4 15.2 12 20.3 Z" fill="#FFFFFF"/>
+  <text x="61" y="28.2" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="16.5" font-weight="600" fill="#FFFFFF">Donate</text>
+</svg>
