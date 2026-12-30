@@ -11,46 +11,37 @@
 
 <br/>
 
-**Lyric Status** reads what you're playing through Windows, fetches time-synced lyrics automatically, and pushes each line to your Discord custom status in real time — no Spotify API key, no third-party accounts, no setup beyond pasting your Discord token.
+**Lyric Status** sees what you're playing through Windows, finds the time-synced lyrics, and sets each line as your Discord custom status while the song plays. You only need to paste in your Discord token. There's no Spotify API key or extra account to set up.
 
 <br/>
 
 </div>
 
----
+## Features
 
-## ✨ Features
+- Works with Spotify, browsers, VLC or any other media player, without API keys. It reads the current track from Windows Media Transport Controls (SMTC).
+- Finds lyrics by itself. It searches [LRCLib](https://lrclib.net) by artist and song title and picks the best synced match.
+- If it picks the wrong lyrics, you can search LRCLib yourself or paste your own in LRC format.
+- Each line goes to your Discord custom status as it plays, accurate to about 100 ms.
+- A green and black dashboard at `http://127.0.0.1:3030` shows the current track, live lyric, progress bar and settings.
+- You can turn the lyric status on or off, clear it when you pause, and put the song title in front of each line.
 
-- 🎵 **No API keys** — reads the current track directly from Windows Media Transport Controls (SMTC), so it works with Spotify, browsers, VLC, or any media player
-- 🎤 **Auto lyrics** — searches [LRCLib](https://lrclib.net) automatically by artist name and song title, picks the best synced match
-- ✏️ **Manual override** — search LRCLib yourself or paste your own LRC-format lyrics if auto-fetch gets it wrong
-- 💬 **Real-time Discord status** — each lyric line is pushed to your Discord custom status as it plays, ~100ms accuracy
-- 🖥️ **Local dashboard** — clean green & black web UI at `http://127.0.0.1:3030` showing the current track, live lyric, progress bar, and settings
-- ⚙️ **Settings** — toggle lyric push on/off, clear status on pause, add a song title prefix
+## Preview
 
----
-
-## 📸 Preview
-
-> Dashboard running in browser while Spotify is playing
+The dashboard in a browser while Spotify is playing:
 
 <img width="1914" height="939" alt="image" src="https://github.com/user-attachments/assets/65f3ec77-2987-49d1-91cf-214ab76c495a" />
 
 
-
----
-
-## 🔧 Requirements
+## Requirements
 
 | Tool | Version | Link |
 |---|---|---|
-| Windows | 10 or 11 | — |
+| Windows | 10 or 11 | |
 | Node.js | 18 or newer | [nodejs.org](https://nodejs.org) |
 | .NET SDK | 8.0 | [dotnet.microsoft.com](https://dotnet.microsoft.com/download) |
 
----
-
-## 🚀 Setup
+## Setup
 
 ### 1. Clone the repo
 
@@ -61,9 +52,9 @@ cd lyric-status
 
 ### 2. Double-click `start.bat`
 
-That's it. The batch file will:
-- Check that Node.js and .NET are installed
-- Install npm dependencies automatically
+The batch file will:
+- Check that Node.js is installed
+- Install the npm dependencies
 - Build the C# track helper (`get-track.exe`)
 - Start the server and open `http://127.0.0.1:3030` in your browser
 
@@ -76,7 +67,7 @@ Open the dashboard → **Settings** tab → paste your Discord user token → **
 
 <br/>
 
-First Method:
+First method:
 
 1. Open Discord in your browser or desktop app
 2. Press **F12** to open DevTools
@@ -84,49 +75,41 @@ First Method:
 4. Filter by `science`
 5. Click any request → **Headers** → copy the value next to `Authorization`
 
-Second Method:
+Second method:
 
-1. Open Discord in **(Browser)**
+1. Open Discord in your browser
 2. Press **F12** to open DevTools
 3. Go to the **Application** tab
 4. Open local storage and select https://discord.com
 5. Scroll down till you find **token**
-6. Copy the value — that's your token
+6. Copy the value
 
-> ⚠️ **Your token is the password to your account. Never share it, never paste it anywhere except this app. The token is stored locally in `.config.json` and never leaves your machine.**
+> ⚠️ **Your token works like the password to your account. Never share it or paste it anywhere except this app.** It's stored on your PC in `.config.json` and only ever sent to `discord.com`.
 
 </details>
 
----
+## Lyrics
 
-## 🎤 Lyrics
+When a new song starts, Lyric Status runs three LRCLib searches at once with the artist and track title, scores all the results, and uses the best synced match.
 
-**Auto mode** — when a new song starts, Lyric Status automatically searches LRCLib using the artist name and track title, runs three parallel queries, scores all results, and applies the best synced match.
-
-**If auto-fetch gets it wrong:**
-
-Go to the **Lyrics** tab in the dashboard:
+If it gets the wrong one, go to the **Lyrics** tab in the dashboard:
 
 | Option | What it does |
 |---|---|
-| **Search** | Search LRCLib manually with any query, see scored results, click "Use this" |
+| **Search** | Search LRCLib for anything, look through the scored results and click "Use this" |
 | **Manual editor** | Paste LRC-format lyrics with timestamps (`[0:12.34] Line text`) or plain text (auto-spaced 3s apart) |
 
-Lyrics are saved locally in `.lyrics.json` and reused instantly on repeat plays.
+Lyrics are saved in `.lyrics.json` on your PC and reused the next time you play the song.
 
----
-
-## ⚙️ Settings
+## Settings
 
 | Setting | Default | Description |
 |---|---|---|
-| Lyric status | ✅ On | Push each lyric line to your Discord custom status |
-| Clear on pause | ✅ On | Remove the Discord status when playback pauses |
-| Title prefix | ❌ Off | Prefix each line with `♪ Song Title — ` |
+| Lyric status | On | Push each lyric line to your Discord custom status |
+| Clear on pause | On | Remove the Discord status when playback pauses |
+| Title prefix | Off | Prefix each line with `♪ Song Title — ` |
 
----
-
-## 📁 File Structure
+## File structure
 
 ```
 lyric-status/
@@ -145,18 +128,16 @@ lyric-status/
 └── .lyrics.json            ← Auto-created — lyrics cache
 ```
 
----
-
-## ❓ FAQ
+## FAQ
 
 **Does it work with Spotify Free?**
-Yes. It reads the track from Windows, not from Spotify's API, so no account tier matters.
+Yes. It reads the track from Windows, not from Spotify's API, so it doesn't matter which Spotify plan you have.
 
 **Does it work with YouTube / browsers?**
-Yes. Any media player that registers with Windows SMTC works — Spotify, Chrome, Edge, Firefox, VLC, foobar2000, etc.
+Yes. Any media player that registers with Windows SMTC works, such as Spotify, Chrome, Edge, Firefox, VLC and foobar2000.
 
 **Will Discord ban me for using a user token?**
-Using a user token for automation is against Discord's ToS. This tool only updates your custom status — a single PATCH request per lyric line — which is the same thing you'd do manually. Use at your own discretion.
+Using a user token for automation is against Discord's ToS. This tool only updates your custom status, with a single PATCH request per lyric line, which is the same thing you'd do manually. Use it at your own discretion.
 
 **Lyrics are wrong / not loading?**
 Go to the **Lyrics** tab and use the search box to find the correct LRCLib entry, or paste your own LRC file in the manual editor.
@@ -164,9 +145,7 @@ Go to the **Lyrics** tab and use the search box to find the correct LRCLib entry
 **How do I run it on startup?**
 Press `Win + R`, type `shell:startup`, press Enter, then copy a shortcut to `start.bat` into that folder.
 
----
-
-## 🛠️ Manual Build (if `start.bat` doesn't work)
+## Manual build (if `start.bat` doesn't work)
 
 ```bat
 :: Install dependencies
@@ -180,8 +159,6 @@ node src/server.js
 ```
 
 Then open `http://127.0.0.1:3030`.
-
----
 
 <div align="center">
 
