@@ -18,7 +18,11 @@ With **Word by word** on, the words in the window light up one after another, li
 
 <p align="center"><img src="docs/player.webp" width="900" alt="Your player, right here: opening the volume, turning on shuffle, skipping to the next song and turning on repeat in Lyric Status"></p>
 
-The buttons under the lyrics control the player you already use, such as Spotify or your browser. Rest the mouse on the speaker to open the volume, and drag the timeline to move along the song. The app only shows the buttons your player allows. Apple Music for Windows, for one, doesn't let other apps shuffle, repeat or move the timeline.
+The buttons under the lyrics control the player you already use, such as Spotify, Apple Music or your browser. Rest the mouse on the speaker to open the volume, and drag the timeline to move along the song. The app only shows the buttons that work with your player.
+
+<p align="center"><img src="docs/lines.webp" width="900" alt="Jump to any line: a click on a line of the lyrics moves the song there"></p>
+
+Missed a line, or want to hear one again? Click it. Lines light up under the mouse, so you can see which one you're about to play. Apple Music only jumps to whole seconds, so there it can start slightly before or after the line.
 
 <p align="center"><img src="docs/click.webp" width="900" alt="Click the cover, hear the song: a click on the cover in the Discord card opens the song"></p>
 
@@ -71,9 +75,12 @@ If the app picked the wrong version, press the magnifying glass. You can search 
 
 - Works with any player that shows up in Windows' own media controls, including Spotify, Apple Music and music in your browser
 - Play, pause, next, previous, shuffle and repeat, right on the player itself
+- Shuffle, repeat and the timeline work in Apple Music for Windows too
 - Drag the timeline to move along the song
 - Rest the mouse on the speaker to open the volume, click it to mute, or turn the wheel over it
 - Click a line to jump to it
+
+- Only follows music. Videos and random sounds from websites stay out
 
 Not every player allows all of that, and the app only shows the buttons that work.
 
@@ -131,7 +138,11 @@ The card uses the feature Discord made for this. The optional **Custom status** 
 
 ### Why don't I see shuffle and repeat?
 
-Your player doesn't let other apps control them. Apple Music for Windows is one of those. The buttons appear by themselves with a player that does.
+Your player doesn't let other apps control them, and the buttons appear by themselves with a player that does.
+
+### Do shuffle and repeat work with Apple Music on Windows?
+
+Yes. Apple Music doesn't offer those two or its timeline to other apps, so Lyric Status finds them in Apple Music's window and presses them there, without bringing it to the front. It uses the same Windows feature as screen readers. If the buttons are missing, open Apple Music's window once.
 
 ### Where do the lyrics come from?
 

@@ -68,11 +68,6 @@ fn main() {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(null(), 2); // for windows and the shell
     }
-    if has("--apple-music") {
-        // For finding out why shuffle and repeat are missing there.
-        let _ = std::fs::write(std::env::temp_dir().join("lyric-status-apple-music.txt"), apple::describe());
-        return;
-    }
     // The installer, the program and the uninstaller are all this one file.
     let named_setup = std::env::current_exe().is_ok_and(|p| p.file_stem().is_some_and(|n| n.to_string_lossy().to_lowercase().contains("setup")));
     let removing = has("--uninstall");

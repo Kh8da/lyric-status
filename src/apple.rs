@@ -351,41 +351,6 @@ fn press<T: PartialEq>(b: &IUIAutomationElement, look: impl Fn() -> T) -> bool {
     true
 }
 
-/// What can be seen of the buttons, to find out why they do not work. Has no song names.
-pub fn describe() -> String {
-    let mut out = format!("Lyric Status {}\r\n", env!("CARGO_PKG_VERSION"));
-    let mut say = |s: String| out.push_str(&(s + "\r\n"));
-    let all = windows_of("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App");
-    let small = all.iter().filter(|w| unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(**w as _) } != 0).count();
-    say(format!("windows: {}, minimized: {small}", all.len()));
-    let Ok(hand) = Hand::new() else { return "no accessibility".into() };
-    let Some(bar) = hand.bar(&all) else {
-        say("no player bar".into());
-        return out;
-    };
-    let line = |b: &IUIAutomationElement, label: String| {
-        let (kind, class) = unsafe { (b.CurrentControlType().unwrap_or_default().0, b.CurrentClassName().unwrap_or_default()) };
-        format!("{kind} {class} {:?} {label:?} state {:?} status {:?} pushes {}", id(b), state(b).map(|s| s.0), Face::of(b).status, pushes(b))
-    };
-    for b in hand.all(&bar) {
-        // Labels only of the buttons, as the others hold the song.
-        let ours = which(&id(&b), &label(&b)).is_some() || state(&b).is_some() || id(&b).starts_with("TransportControl");
-        say(line(&b, if ours { label(&b) } else { "-".into() }));
-        if let Ok(p) = unsafe { b.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId) } {
-            let v = unsafe { [p.CurrentMinimum(), p.CurrentValue(), p.CurrentMaximum(), p.CurrentSmallChange()] }.map(|v| v.unwrap_or(-1.));
-            say(format!("  slides {v:?}, read only {:?}", unsafe { p.CurrentIsReadOnly() }.map(|v| v.as_bool()).ok()));
-        }
-    }
-    // In case it is somewhere else in the window.
-    for w in &all {
-        let Ok(top) = (unsafe { hand.0.ElementFromHandle(HWND(*w as _)) }) else { continue };
-        for b in hand.all(&top).iter().filter(|b| id(b).to_lowercase().contains("repeat")) {
-            say(format!("anywhere: {}", line(b, "-".into())));
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
