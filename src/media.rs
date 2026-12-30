@@ -255,7 +255,7 @@ fn follow(tell: &impl Fn(News)) -> Result<()> {
     let judge = Judge::default();
     let mut pokes = vec![Poke::Players];
     let (mut can, mut sound) = (Can::default(), Sound::default());
-    // Apple Music only lets these two be pressed in its window.
+    // Apple Music only lets these be used in its window.
     let (mut hand, mut side): (Option<Sender<Ask>>, _) = (None, Side::default());
     loop {
         if pokes.contains(&Poke::Players) {
@@ -305,6 +305,14 @@ fn follow(tell: &impl Fn(News)) -> Result<()> {
                         let _ = to.send(Poke::Time);
                     });
                 }
+                (Poke::Do(Order::Seek(ms)), Some(w)) if apple.is_some() && side.seek => {
+                    let secs = last.as_ref().map_or(0., |l| l.0.secs);
+                    if let Some(hand) = hand.as_ref().filter(|_| secs > 0.) {
+                        let _ = hand.send(Ask::Seek(ms / 1000. / secs));
+                    } else {
+                        w.obey(Order::Seek(*ms));
+                    }
+                }
                 // The same, but these are known at once.
                 (Poke::Do(o), Some(w)) if !w.obey(*o) => tell(News::Time(report(w, w.status()).0)),
                 _ => {}
@@ -318,6 +326,7 @@ fn follow(tell: &impl Fn(News)) -> Result<()> {
         if apple.is_some() {
             able.shuffle = able.shuffle.or(side.shuffle);
             able.repeat = able.repeat.or(side.repeat);
+            able.seek |= side.seek;
         }
         if able != can {
             can = able;

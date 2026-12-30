@@ -77,6 +77,8 @@ enum Id {
     OnOff,
     Field,
     Hit(usize),
+    /// A line of the lyrics, to jump to.
+    Line(usize),
     Bar,
     Paste,
     Remove,
@@ -158,6 +160,12 @@ struct State {
     back: bool,
     was: Page,
     hover: Option<Id>,
+    /// Where the mouse is, and since when. Lines that glide past a mouse nobody moves
+    /// should not light up one after the other.
+    mouse: Option<(i32, i32)>,
+    stir: f64,
+    /// Where the mouse button went down.
+    from: (i32, i32),
     glow: Glow,
     down: Option<Id>,
     focus: Option<Id>,
@@ -407,7 +415,7 @@ impl State {
         let none = Rc::new(Image::default());
         let mut s = Self {
             card, page: Page::Now, slide: None, enter: Anim::still(1.), t: 1., back: false, was: Page::Now,
-            hover: None, glow: Glow::default(), down: None, focus: None, motion: ui::motion(),
+            hover: None, mouse: None, stir: 0., from: (0, 0), glow: Glow::default(), down: None, focus: None, motion: ui::motion(),
             held: None, pushed: None, wide: false, idle: None, tone: 0,
             moves: [false, false, false, shown.now.can.shuffle == Some(true), shown.now.can.repeat.is_some_and(|r| r != Repeat::Off), false].map(|on| {
                 Move { anim: Anim::still(on as u8 as f32), drawn: on as u8 as f32 }
@@ -655,7 +663,25 @@ impl State {
     }
 
     fn at(&self, p: (i32, i32)) -> Option<Id> {
-        self.items().iter().find(|i| i.0.has(p)).map(|i| i.1)
+        self.items().iter().find(|i| i.0.has(p)).map(|i| i.1).or_else(|| self.line_at(p).map(Id::Line))
+    }
+
+    /// The line at a point, if pressing it leads anywhere.
+    fn line_at(&self, p: (i32, i32)) -> Option<usize> {
+        let n = &self.shown.now;
+        (self.page == Page::Now && self.slide.is_none() && n.can.seek && n.words == Words::Here).then(|| self.flow.seen_at(p))?
+    }
+
+    /// Lights up the line under the mouse.
+    fn point(&mut self, now: f64) {
+        if let (Some(p), None | Some(Id::Line(_))) = (self.mouse, self.hover) {
+            let still = self.stir == 0. || self.shown.now.clock.playing && now - self.stir > 2.5;
+            self.hover = if still { None } else { self.at(p) };
+        }
+        let line = |id: Option<Id>| if let Some(Id::Line(i)) = id { Some(i) } else { None };
+        // Held down, it stays the same line even while they glide on.
+        let held = line(self.down);
+        self.flow.point(held.or(line(self.hover)), held.is_some());
     }
 
     // ---- changes ----
@@ -883,8 +909,11 @@ impl State {
         }
         let moves = self.moves();
         self.flow.song = song;
+        self.point(now);
         let flows = self.flow.step(now, moves).or(&self.old_flow.as_mut().map_or(Rect::default(), |f| f.step(now, moves)));
         self.flow.prepare();
+        // They may have moved on under the mouse.
+        self.point(now);
         if self.old_flow.as_ref().is_some_and(|f| !f.moving()) {
             self.old_flow = None;
         }
@@ -1626,6 +1655,13 @@ fn press(s: &mut State, h: HWND, id: Id) -> After {
         Id::Find => s.go(if s.page == Page::Find { Page::Now } else { Page::Find }, h),
         Id::Settings => s.go(if s.page == Page::Settings { Page::Now } else { Page::Settings }, h),
         Id::Close => s.card.f.leave(),
+        Id::Line(i) => {
+            let Some(at) = s.shown.now.lines.get(i).map(|l| l.at as f64) else { return None };
+            s.flow.home();
+            // Until the mouse moves again, the lines gliding past it stay dark.
+            (s.stir, s.hover) = (0., None);
+            return after(move || app::seek(at));
+        }
         Id::Help if s.shown.now.words == Words::Missing => s.go(Page::Find, h),
         Id::Help => return after(app::search_again),
         Id::Anyway => return after(|| app::change(|c| c.always = true)),
@@ -1945,6 +1981,20 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             s.hidden = false;
             let p = s.card.f.local(l);
             win::watch_leave(h);
+            // Windows also says this when only the picture has changed.
+            if s.mouse != Some(p) {
+                (s.mouse, s.stir) = (Some(p), ui::now());
+            }
+            let far = (p.0 - s.from.0).abs().max((p.1 - s.from.1).abs()) as f32;
+            if matches!(s.down, Some(Id::Line(_))) && far > 5. * s.card.k {
+                // Pulling at a line moves the window, as it does everywhere else.
+                (s.down, s.hover, s.mouse) = (None, None, None);
+                let at = win::point(l);
+                let at = (at.0 - p.0 + s.from.0, at.1 - p.1 + s.from.1);
+                s.card.f.ask(h);
+                PostMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION as WPARAM, (at.1 << 16 | at.0 & 0xFFFF) as LPARAM);
+                return 0;
+            }
             if let Some((id, _)) = s.held {
                 let then = s.hold(id, p.0);
                 s.card.f.ask(h);
@@ -1976,7 +2026,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             if s.hover == Some(Id::Bar) {
                 s.scroll.near(false);
             }
-            s.hover = None;
+            (s.hover, s.mouse) = (None, None);
             s.card.f.ask(h);
             return 0;
         }
@@ -1990,6 +2040,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             }
             match s.page {
                 Page::Now if !s.flow.is_empty() => {
+                    s.stir = ui::now();
                     s.flow.look(-turn * 96. * s.card.k, ui::now());
                     s.timers(h);
                 }
@@ -2004,7 +2055,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let p = s.card.f.local(l);
-            s.down = s.at(p);
+            (s.down, s.from) = (s.at(p), p);
             if let Some(Id::Shuffle | Id::Previous | Id::Play | Id::Next | Id::Repeat | Id::Mute) = s.down {
                 s.pushed = s.down;
                 s.moves[PUSH].anim.go(1., ui::now(), if s.motion { 0.1 } else { 0. });
@@ -2048,7 +2099,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                 }
             } else if matches!(down, Some(Id::Field | Id::Bar)) {
                 ReleaseCapture();
-            } else if let Some(id) = down.filter(|d| on == Some(*d) && *d != Id::Tap) {
+            } else if let Some(id) = down.filter(|d| (on == Some(*d) || matches!(d, Id::Line(_))) && *d != Id::Tap) {
                 then = press(s, h, id);
             }
         }
@@ -2314,6 +2365,12 @@ mod tests {
         n.song.title = "Paper Lanterns Over the Long and Quiet Harbour".into();
         let mut s = window(&n, 1.5);
         s.beat = Anim::still(1.);
+        for (down, name) in [(false, "line-hover"), (true, "line-down")] {
+            on_line(&mut s, 5);
+            s.down = down.then_some(Id::Line(5));
+            save(&mut s, name);
+        }
+        (s.mouse, s.down) = (None, None);
         s.hover = Some(Id::Loud);
         save(&mut s, "loud-open");
         s.hover = Some(Id::Time);
@@ -2341,6 +2398,40 @@ mod tests {
         }
     }
 
+    /// Puts the mouse on a line.
+    fn on_line(s: &mut State, i: usize) {
+        settle(s);
+        let r = s.flow_at();
+        let p = (r.t..r.b).map(|y| (r.l + 40, y)).find(|p| s.at(*p) == Some(Id::Line(i))).expect("it is in sight");
+        (s.mouse, s.stir, s.hover) = (Some((p.0, p.1 + 4)), ui::now(), None);
+    }
+
+    #[test]
+    fn a_line_can_be_pressed() {
+        let mut s = window(&song(false), 1.);
+        on_line(&mut s, 4);
+        settle(&mut s);
+        assert_eq!(s.hover, Some(Id::Line(4)));
+        assert!(press(&mut s, null_mut(), Id::Line(4)).is_some());
+        settle(&mut s);
+        assert_eq!(s.hover, None, "what glides past stays dark");
+        // Buttons go first, and nothing is offered that the player would not do.
+        assert!(s.items().iter().all(|i| s.at((i.0.l + 2, i.0.t + 2)) == Some(i.1)));
+        let p = s.mouse.unwrap();
+        s.shown.now.can.seek = false;
+        assert_eq!(s.at(p), None);
+        assert!(press(&mut s, null_mut(), Id::Line(99)).is_none());
+        // A mouse that rests does not light up line after line.
+        s.shown.now.can.seek = true;
+        s.shown.now.clock.playing = true;
+        s.stir = ui::now() - 3.;
+        s.tick();
+        assert_eq!(s.hover, None);
+        s.stir = ui::now();
+        s.tick();
+        assert!(matches!(s.hover, Some(Id::Line(_))));
+    }
+
     /// Whatever happens, drawing only what changed leaves the right picture.
     #[test]
     fn nothing_is_left_out_of_date() {
@@ -2363,6 +2454,15 @@ mod tests {
             s.hover = Some(id);
             check(&mut s);
         }
+        on_line(&mut s, 5);
+        check(&mut s);
+        s.down = Some(Id::Line(5));
+        check(&mut s);
+        (s.down, s.stir) = (None, ui::now());
+        s.flow.look(60., ui::now());
+        check(&mut s);
+        (s.mouse, s.hover) = (None, None);
+        check(&mut s);
         press(&mut s, null_mut(), Id::Next);
         check(&mut s);
         let mut other = s.shown.now.clone();
@@ -2442,6 +2542,9 @@ mod tests {
             run("next page", &mut s);
             s.hover = Some(Id::Title);
             run("hover", &mut s);
+            s.go(Page::Now, null_mut());
+            on_line(&mut s, 5);
+            run("line", &mut s);
         }
     }
 

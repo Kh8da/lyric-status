@@ -1,5 +1,5 @@
-//! Shuffle and repeat in Apple Music. It says no when Windows asks for these, so this
-//! presses the buttons in its window, the way a screen reader would.
+//! Shuffle, repeat and the timeline in Apple Music. It says no when Windows asks for
+//! these, so this uses the buttons in its window, the way a screen reader would.
 
 use crate::{media::Repeat, sound};
 use std::{
@@ -22,16 +22,20 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadPr
 /// The part of its window with the player's buttons. Nothing outside of it is touched:
 /// the "Shuffle" of a playlist would start playing that.
 const BAR: &str = "TransportBar";
+/// The timeline in there.
+const LINE: &str = "LCDScrubber";
 
 pub fn is_it(app: &str) -> bool {
     app.to_lowercase().contains("applemusic")
 }
 
 /// How the two buttons stand. None for one that cannot be found.
+/// `seek` is whether there is a timeline that can be moved.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub struct Side {
     pub shuffle: Option<bool>,
     pub repeat: Option<Repeat>,
+    pub seek: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -39,6 +43,8 @@ pub enum Ask {
     Look,
     Shuffle(bool),
     Repeat(Repeat),
+    /// To this part of the song, from 0 to 1.
+    Seek(f64),
 }
 
 /// Does it on a thread of its own, as Apple Music may take its time. `tell` hears how
@@ -48,8 +54,15 @@ pub fn start(app: String, tell: impl Fn(Side) + Send + 'static) -> Sender<Ask> {
     std::thread::spawn(move || {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let Ok(hand) = Hand::new() else { return };
-        let mut kept = vec![];
-        while let Ok(ask) = from.recv() {
+        let mut kept = Kept::default();
+        while let Ok(mut ask) = from.recv() {
+            // Of several jumps in a row, only the last one matters.
+            while let (Ask::Seek(_), Ok(next)) = (ask, from.try_recv()) {
+                if !matches!(next, Ask::Seek(_)) {
+                    tell(hand.go(&windows_of(&app), &mut kept, ask));
+                }
+                ask = next;
+            }
             tell(hand.go(&windows_of(&app), &mut kept, ask));
         }
     });
@@ -93,6 +106,32 @@ fn which(id: &str, label: &str) -> Option<Which> {
     })
 }
 
+/// What a label says about repeat. One that names an action, like "Turn off repeat",
+/// says nothing about how it stands.
+fn told(label: &str) -> Option<Repeat> {
+    let low = label.to_lowercase();
+    let words: Vec<&str> = low.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let has = |any: &[&str]| words.iter().any(|w| any.contains(w));
+    match () {
+        _ if has(&["turn", "switch", "set", "enable", "disable"]) => None,
+        _ if has(&["off", "none"]) => Some(Repeat::Off),
+        _ if has(&["one", "1", "song", "track"]) => Some(Repeat::One),
+        _ if has(&["all", "on"]) => Some(Repeat::All),
+        _ => None,
+    }
+}
+
+/// The buttons from the last time, which go on working when a minimized window no
+/// longer shows them.
+#[derive(Default)]
+struct Kept {
+    shuffle: Option<IUIAutomationElement>,
+    repeat: Option<IUIAutomationElement>,
+    line: Option<IUIAutomationElement>,
+    /// Where the presses led to, for a button that does not say how it stands.
+    guess: Option<Repeat>,
+}
+
 struct Hand(IUIAutomation);
 
 impl Hand {
@@ -117,47 +156,73 @@ impl Hand {
         }
     }
 
-    fn buttons(&self, bar: &IUIAutomationElement) -> Vec<(Which, IUIAutomationElement)> {
-        let find = || -> Result<Vec<_>> {
-            unsafe {
-                let is = self.0.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_ButtonControlTypeId.0))?;
-                let all = bar.FindAll(TreeScope_Descendants, &is)?;
-                let name = |e: &IUIAutomationElement| which(&e.CurrentAutomationId().unwrap_or_default().to_string(), &e.CurrentName().unwrap_or_default().to_string());
-                Ok((0..all.Length()?).filter_map(|i| all.GetElement(i).ok()).filter_map(|e| Some((name(&e)?, e))).collect())
-            }
+    /// Everything in the player's part of the window.
+    fn all(&self, within: &IUIAutomationElement) -> Vec<IUIAutomationElement> {
+        let find = || unsafe {
+            let all = within.FindAll(TreeScope_Descendants, &self.0.CreateTrueCondition()?)?;
+            Ok::<_, windows::core::Error>((0..all.Length()?).filter_map(|i| all.GetElement(i).ok()).collect())
         };
         find().unwrap_or_default()
     }
 
-    /// How the buttons stand after doing what was asked. `kept` are the ones from the
-    /// last time, which go on working when a minimized window no longer shows them.
-    fn go(&self, windows: &[isize], kept: &mut Vec<(Which, IUIAutomationElement)>, ask: Ask) -> Side {
-        let fresh = self.bar(windows).map(|b| self.buttons(&b)).unwrap_or_default();
-        if !fresh.is_empty() {
-            *kept = fresh;
+    /// The button for `w`. One that says how it stands goes before one that does not.
+    fn button(&self, all: &[IUIAutomationElement], w: Which) -> Option<IUIAutomationElement> {
+        let mut fit: Vec<_> = all.iter().filter(|e| which(&id(e), &label(e)) == Some(w) && (state(e).is_some() || pushes(e))).collect();
+        fit.sort_by_key(|e| state(e).is_none());
+        fit.first().map(|e| (*e).clone())
+    }
+
+    /// How the buttons stand after doing what was asked.
+    fn go(&self, windows: &[isize], kept: &mut Kept, ask: Ask) -> Side {
+        let all = self.bar(windows).map(|b| self.all(&b)).unwrap_or_default();
+        kept.shuffle = self.button(&all, Which::Shuffle).or(kept.shuffle.take());
+        kept.repeat = self.button(&all, Which::Repeat).or(kept.repeat.take());
+        kept.line = all.iter().find(|e| id(e) == LINE && range(e).is_some()).cloned().or(kept.line.take());
+        if let (Ask::Seek(part), Some((slide, low, high))) = (ask, kept.line.as_ref().and_then(range)) {
+            let _ = unsafe { slide.SetValue(low + (high - low) * part.clamp(0., 1.)) };
         }
-        let buttons = &*kept;
-        let get = |w: Which| buttons.iter().find(|b| b.0 == w).map(|b| &b.1);
-        let (shuffle, repeat) = (get(Which::Shuffle), get(Which::Repeat));
-        match ask {
-            Ask::Look => {}
-            Ask::Shuffle(to) => {
-                if let Some(b) = shuffle.filter(|b| mixed(b) != Some(to)) {
-                    press(b, || mixed(b));
-                }
+        match (ask, &kept.shuffle, &kept.repeat) {
+            (Ask::Shuffle(to), Some(b), _) if mixed(b) != Some(to) => {
+                press(b, || mixed(b));
             }
-            Ask::Repeat(to) => {
-                if let Some(b) = repeat {
-                    // One press leads to the next of three.
-                    for _ in 0..2 {
-                        if round(b) == Some(to) || !press(b, || round(b)) {
-                            break;
-                        }
+            // One press leads to the next of three.
+            (Ask::Repeat(to), _, Some(b)) if round(b).is_some() => {
+                for _ in 0..2 {
+                    if round(b) == Some(to) || !press(b, || round(b)) {
+                        break;
                     }
                 }
             }
+            (Ask::Repeat(to), _, Some(b)) if push(b) => kept.guess = Some(to),
+            _ => {}
         }
-        Side { shuffle: shuffle.and_then(mixed), repeat: repeat.and_then(round) }
+        Side {
+            shuffle: kept.shuffle.as_ref().and_then(mixed),
+            repeat: kept.repeat.as_ref().map(|b| round(b).or(kept.guess).unwrap_or(Repeat::Off)),
+            seek: kept.line.as_ref().and_then(range).is_some(),
+        }
+    }
+}
+
+fn id(b: &IUIAutomationElement) -> String {
+    unsafe { b.CurrentAutomationId() }.unwrap_or_default().to_string()
+}
+
+fn label(b: &IUIAutomationElement) -> String {
+    unsafe { b.CurrentName() }.unwrap_or_default().to_string()
+}
+
+/// Whether it can be pressed without having an on and off.
+fn pushes(b: &IUIAutomationElement) -> bool {
+    unsafe { b.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }.is_ok()
+}
+
+/// A timeline that can be moved, with where it starts and ends.
+fn range(b: &IUIAutomationElement) -> Option<(IUIAutomationRangeValuePattern, f64, f64)> {
+    unsafe {
+        let p = b.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId).ok()?;
+        let (low, high) = (p.CurrentMinimum().ok()?, p.CurrentMaximum().ok()?);
+        (high > low && !p.CurrentIsReadOnly().ok()?.as_bool()).then_some((p, low, high))
     }
 }
 
@@ -174,14 +239,22 @@ fn round(b: &IUIAutomationElement) -> Option<Repeat> {
         _ if s == ToggleState_Off => Repeat::Off,
         _ if s == ToggleState_On => Repeat::All,
         _ => Repeat::One,
-    })
+    }).or_else(|| told(&label(b))).or_else(|| told(&unsafe { b.CurrentItemStatus() }.unwrap_or_default().to_string()))
+}
+
+fn push(b: &IUIAutomationElement) -> bool {
+    unsafe {
+        match b.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
+            Ok(p) => p.Toggle(),
+            _ => b.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).and_then(|p| p.Invoke()),
+        }
+    }.is_ok()
 }
 
 /// True once `look` has changed.
 fn press<T: PartialEq>(b: &IUIAutomationElement, look: impl Fn() -> T) -> bool {
     let was = look();
-    let done = unsafe { b.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).and_then(|p| p.Toggle()) };
-    done.is_ok() && (0..15).any(|_| {
+    push(b) && (0..15).any(|_| {
         std::thread::sleep(Duration::from_millis(50));
         look() != was
     })
@@ -199,15 +272,24 @@ pub fn describe() -> String {
         say("no player bar".into());
         return out;
     };
-    unsafe {
-        let Ok(is) = hand.0.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_ButtonControlTypeId.0)) else { return out };
-        let Ok(list) = bar.FindAll(TreeScope_Descendants, &is) else { return out };
-        for b in (0..list.Length().unwrap_or(0)).filter_map(|i| list.GetElement(i).ok()) {
-            let id = b.CurrentAutomationId().unwrap_or_default().to_string();
-            // Labels only of the two that matter.
-            let label = b.CurrentName().unwrap_or_default().to_string();
-            let label = if which(&id, &label).is_some() { label } else { "-".into() };
-            say(format!("button {id:?} {label:?} state {:?} usable {}", state(&b).map(|s| s.0), b.CurrentIsEnabled().is_ok_and(|v| v.as_bool())));
+    let line = |b: &IUIAutomationElement, label: String| {
+        let (kind, class) = unsafe { (b.CurrentControlType().unwrap_or_default().0, b.CurrentClassName().unwrap_or_default()) };
+        format!("{kind} {class} {:?} {label:?} state {:?} pushes {}", id(b), state(b).map(|s| s.0), pushes(b))
+    };
+    for b in hand.all(&bar) {
+        // Labels only of the buttons, as the others hold the song.
+        let ours = which(&id(&b), &label(&b)).is_some() || state(&b).is_some() || id(&b).starts_with("TransportControl");
+        say(line(&b, if ours { label(&b) } else { "-".into() }));
+        if let Ok(p) = unsafe { b.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId) } {
+            let v = unsafe { [p.CurrentMinimum(), p.CurrentValue(), p.CurrentMaximum(), p.CurrentSmallChange()] }.map(|v| v.unwrap_or(-1.));
+            say(format!("  slides {v:?}, read only {:?}", unsafe { p.CurrentIsReadOnly() }.map(|v| v.as_bool()).ok()));
+        }
+    }
+    // In case it is somewhere else in the window.
+    for w in &all {
+        let Ok(top) = (unsafe { hand.0.ElementFromHandle(HWND(*w as _)) }) else { continue };
+        for b in hand.all(&top).iter().filter(|b| id(b).to_lowercase().contains("repeat")) {
+            say(format!("anywhere: {}", line(b, "-".into())));
         }
     }
     out
@@ -224,6 +306,8 @@ mod tests {
         assert_eq!(which("", "Repeat One"), Some(Which::Repeat));
         assert_eq!(which("RepeatButton", "Zufall"), Some(Which::Repeat));
         assert_eq!(which("TransportControl_PlayPauseStop", "Play"), None);
+        assert_eq!([told("Repeat Off"), told("Repeat All"), told("Repeat One"), told("Repeat")], [Some(Repeat::Off), Some(Repeat::All), Some(Repeat::One), None]);
+        assert_eq!([told("Turn off repeat"), told("Phone")], [None, None]);
         assert!(is_it("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App") && !is_it("Spotify.exe"));
     }
 
@@ -235,7 +319,7 @@ mod tests {
         let w: isize = std::env::var("STANDIN").unwrap().trim().parse().unwrap();
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let hand = Hand::new().unwrap();
-        let mut kept = vec![];
+        let mut kept = Kept::default();
         let mut go = |a, seen: bool| {
             let start = std::time::Instant::now();
             let s = hand.go(&[w][..seen as usize], &mut kept, a);
@@ -251,14 +335,21 @@ mod tests {
                 assert_ne!(unsafe { IsIconic(w as _) }, 0);
             }
             println!("minimized {minimized}, found again {}", seen && hand.bar(&[w]).is_some());
-            assert_eq!(go(Ask::Look, seen), Side { shuffle: Some(false), repeat: Some(Repeat::Off) });
+            assert_eq!(go(Ask::Look, seen), Side { shuffle: Some(false), repeat: Some(Repeat::Off), seek: true });
+            for part in [0.25, 0.9, 0.5] {
+                assert!(go(Ask::Seek(part), seen).seek);
+            }
             assert_eq!(go(Ask::Shuffle(true), seen).shuffle, Some(true));
             assert_eq!(go(Ask::Shuffle(true), seen).shuffle, Some(true), "it was on already");
-            for r in [Repeat::All, Repeat::One, Repeat::Off, Repeat::One, Repeat::Off] {
+            // One that does not say how it stands only knows the next step.
+            let steps = [Repeat::All, Repeat::One, Repeat::Off, Repeat::One, Repeat::Off];
+            for r in &steps[..if std::env::var("BLIND").is_ok() { 3 } else { 5 }] {
+                let r = *r;
                 assert_eq!(go(Ask::Repeat(r), seen).repeat, Some(r));
             }
-            assert_eq!(go(Ask::Shuffle(false), seen), Side { shuffle: Some(false), repeat: Some(Repeat::Off) });
+            assert_eq!(go(Ask::Shuffle(false), seen), Side { shuffle: Some(false), repeat: Some(Repeat::Off), seek: true });
         }
         assert!(hand.bar(&[]).is_none());
+        println!("done");
     }
 }

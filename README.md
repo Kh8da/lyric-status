@@ -73,7 +73,7 @@ If the app picked the wrong version, press the magnifying glass. You can search 
 - Play, pause, next, previous, shuffle and repeat, right on the player itself
 - Drag the timeline to move along the song
 - Rest the mouse on the speaker to open the volume, click it to mute, or turn the wheel over it
-- Right-click a line and choose **Play from here** to jump to it
+- Click a line to jump to it
 
 Not every player allows all of that, and the app only shows the buttons that work.
 

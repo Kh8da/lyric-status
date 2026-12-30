@@ -16,6 +16,12 @@ const READ: f32 = 0.15;
 const GLANCE: f64 = 3.;
 /// How bright the words still to come are, in the line being sung.
 const AHEAD: f32 = 0.42;
+/// How bright a line is under the mouse, how large, and how much it gives way to a press.
+const NEAR: f32 = 0.92;
+const CLOSER: f32 = 0.965;
+const GIVES: f32 = 0.02;
+/// How far the glow behind it reaches to the sides, at 100%.
+const WIDER: f32 = 10.;
 /// How soft the edge of the light is as it moves over the words, at 100%.
 const SOFT: f32 = 16.;
 
@@ -39,8 +45,10 @@ struct Verse {
     /// How brightly it shows, and how large.
     a: f32,
     k: f32,
+    /// How much the glow behind it shows.
+    h: f32,
     /// The same as it was drawn last.
-    was: (f32, f32),
+    was: (f32, f32, f32),
     mask: Option<Mask>,
     marks: Vec<(u32, usize)>,
 }
@@ -80,6 +88,9 @@ pub struct Flow {
     last: f64,
     busy: bool,
     leaving: bool,
+    /// The line under the mouse, and whether it is held down.
+    near: Option<usize>,
+    down: bool,
 }
 
 impl Beat {
@@ -122,11 +133,11 @@ impl Flow {
             // Measuring draws nothing, so even long songs open at once.
             let high = gfx::verse_height(&l.text, SIZE * k, at.w());
             let rtl = if l.text == lrc::BREAK { song } else { lrc::rtl(&l.text) };
-            let v = Verse { text: l.text.clone(), rtl, mid: y + high / 2., high, a: 0., k: SMALL, was: (0., SMALL), mask: None, marks: l.marks.clone() };
+            let v = Verse { text: l.text.clone(), rtl, mid: y + high / 2., high, a: 0., k: SMALL, h: 0., was: (0., SMALL, 0.), mask: None, marks: l.marks.clone() };
             y += high + (GAP * k).round();
             v
         }).collect();
-        let mut f = Self { at, k, list, on, y: Spring::default(), drawn: 0., faded: 0., kind: Kind::Sung, by_word: false, song: (0., false), beats: vec![], lit: None, singing: false, away: 0., until: 0., last: 0., busy: true, leaving: false };
+        let mut f = Self { at, k, list, on, y: Spring::default(), drawn: 0., faded: 0., kind: Kind::Sung, by_word: false, song: (0., false), beats: vec![], lit: None, singing: false, away: 0., until: 0., last: 0., busy: true, leaving: false, near: None, down: false };
         f.settle();
         f
     }
@@ -134,7 +145,7 @@ impl Flow {
     /// Takes everything as it is now for drawing.
     fn keep(&mut self) {
         (self.drawn, self.faded) = (self.y.x, 0.);
-        self.list.iter_mut().for_each(|v| v.was = (v.a, v.k));
+        self.list.iter_mut().for_each(|v| v.was = (v.a, v.k, v.h));
     }
 
     /// Lights up words from now on, or whole lines.
@@ -209,6 +220,7 @@ impl Flow {
         self.y = Spring { x: self.goal(), v: 0. };
         for i in 0..self.list.len() {
             (self.list[i].a, self.list[i].k) = self.rest(i);
+            self.list[i].h = self.glow(i);
         }
         self.keep();
     }
@@ -247,7 +259,38 @@ impl Flow {
         (self.mid(self.on) + self.away).clamp(first.min(last), last).round()
     }
 
+    /// Where a line comes to rest: how bright and how large.
     fn rest(&self, i: usize) -> (f32, f32) {
+        let (a, k) = self.apart(i);
+        if self.near != Some(i) || self.leaving {
+            return (a, k);
+        }
+        (a.max(NEAR), k.max(CLOSER) - if self.down { GIVES } else { 0. })
+    }
+
+    /// How much the glow behind a line should show.
+    fn glow(&self, i: usize) -> f32 {
+        match self.near == Some(i) && !self.leaving {
+            true if self.down => 1.,
+            true => 0.7,
+            _ => 0.,
+        }
+    }
+
+    /// The mouse is on this line, or on none.
+    pub fn point(&mut self, near: Option<usize>, down: bool) {
+        if (near, down) != (self.near, self.down) {
+            (self.near, self.down, self.busy) = (near, down, true);
+        }
+    }
+
+    /// Goes back to the line being sung.
+    pub fn home(&mut self) {
+        (self.away, self.busy) = (0., true);
+    }
+
+    /// The same as `rest`, without the mouse.
+    fn apart(&self, i: usize) -> (f32, f32) {
         let d = i as i32 - self.on.map_or(-1, |o| o as i32);
         if self.leaving {
             return (0., self.list[i].k);
@@ -315,9 +358,12 @@ impl Flow {
     /// Moves everything along. Returns the part of the picture that has changed.
     pub fn step(&mut self, now: f64, motion: bool) -> Rect {
         let lit = self.light(motion);
+        let glows = |f: &Self| f.list.iter().any(|v| v.h.max(v.was.2) > 0.);
+        let glowed = glows(self);
         if self.moved(now, motion) {
+            let all = if glowed || glows(self) { self.reach() } else { self.at };
             self.keep();
-            return self.at;
+            return all;
         }
         match self.on.filter(|_| lit) {
             Some(i) => {
@@ -352,16 +398,22 @@ impl Flow {
         let f = 1. - (-dt / 0.11).exp();
         let mut most = 0f32;
         for i in 0..self.list.len() {
-            let (a, k) = self.rest(i);
+            let ((a, k), h) = (self.rest(i), self.glow(i));
+            // The mouse is answered at once. What it leaves behind goes slowly.
+            let f = if h > 0. { 1. - (-dt / 0.05).exp() } else { f };
             let v = &mut self.list[i];
             // A line grows by about as many pixels as it fades steps of brightness.
-            most = most.max((a - v.a).abs() * f).max((k - v.k).abs() * f * 4.);
+            most = most.max((a - v.a).abs() * f).max((k - v.k).abs() * f * 4.).max((h - v.h).abs() * f * 0.3);
             v.a += (a - v.a) * f;
             v.k += (k - v.k) * f;
+            v.h += (h - v.h) * f;
             if (v.a - a).abs() < 0.003 && (v.k - k).abs() < 0.0002 {
                 (v.a, v.k) = (a, k);
             }
-            busy |= (v.a, v.k) != (a, k);
+            if (v.h - h).abs() < 0.01 {
+                v.h = h;
+            }
+            busy |= (v.a, v.k, v.h) != (a, k, h);
         }
         self.busy = busy;
         if !busy {
@@ -379,6 +431,58 @@ impl Flow {
     /// Where line `i` is now: its middle on the window.
     fn place(&self, i: usize) -> f32 {
         self.at.t as f32 + (self.at.h() as f32 * if self.kind == Kind::Loose { READ } else { REST }).round() + self.list[i].mid - self.drawn
+    }
+
+    /// All it may draw on: the glow behind a line is wider than the words.
+    fn reach(&self) -> Rect {
+        let by = (WIDER * self.k).round() as i32;
+        Rect::new(self.at.l - by, self.at.t, self.at.r + by, self.at.b)
+    }
+
+    /// How much shows at a height. It fades out towards the top and the bottom.
+    fn edge(&self, y: i32) -> f32 {
+        let t = (y - self.at.t) as f32 / self.at.h() as f32;
+        let (top, bottom) = if self.kind == Kind::Loose { (0.07, 0.16) } else { (0.22, 0.34) };
+        (t / top).min((1. - t) / bottom).clamp(0., 1.)
+    }
+
+    /// The same for a line the mouse is on, which should be easy to read.
+    fn clear(&self, y: i32, h: f32) -> f32 {
+        let e = self.edge(y);
+        if h > 0. { e.powf(1. - 0.75 * h.min(1.)) } else { e }
+    }
+
+    /// The line at a point, if it can be seen well enough to be pressed.
+    pub fn seen_at(&self, p: (i32, i32)) -> Option<usize> {
+        self.line_at(p).filter(|_| self.edge(p.1) > 0.15)
+    }
+
+    /// The glow behind the line under the mouse.
+    fn draw_glow(&self, px: &mut [u32], row: i32, from: (i32, i32), area: Rect) {
+        let (reach, k) = (self.reach(), self.k);
+        let clip = area.and(&reach);
+        for (i, v) in self.list.iter().enumerate().filter(|(_, v)| v.was.2 > 0.004) {
+            let h = v.was.2;
+            // It opens up a little as it appears.
+            let inside = 5. * k * (1. - h.min(0.7) / 0.7);
+            let (l, r) = (reach.l as f32 + inside, reach.r as f32 - inside);
+            let half = v.high / 2. + 6. * k - inside * 0.4;
+            let (mid, round) = (self.place(i), (12. * k).min(half));
+            for y in ((mid - half).floor() as i32).max(clip.t)..((mid + half).ceil() as i32).min(clip.b) {
+                let light = 0.13 * h * self.clear(y, h) * 255.;
+                let dy = ((y as f32 + 0.5 - mid).abs() - (half - round)).max(0.);
+                for x in clip.l..clip.r {
+                    let cx = x as f32 + 0.5;
+                    let dx = (l + round - cx).max(cx - (r - round)).max(0.);
+                    let cover = (round + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0., 1.);
+                    let a = (light * cover) as usize;
+                    if a > 0 {
+                        let o = &mut px[((y - from.1) * row + x - from.0) as usize];
+                        *o = ui::over(*o, WHITE_LIT[a], 256);
+                    }
+                }
+            }
+        }
     }
 
     /// The line at a point.
@@ -408,20 +512,16 @@ impl Flow {
 
     /// Lays the lines over some pixels, whose rows are `row` long and start at `from`.
     pub fn draw(&self, px: &mut [u32], row: i32, from: (i32, i32), area: Rect) {
+        self.draw_glow(px, row, from, area);
         let clip = area.and(&self.at);
         if clip.empty() {
             return;
         }
-        // Fades out towards the top and the bottom.
-        let edge = |y: i32| {
-            let t = (y - self.at.t) as f32 / self.at.h() as f32;
-            let (top, bottom) = if self.kind == Kind::Loose { (0.07, 0.16) } else { (0.22, 0.34) };
-            (t / top).min((1. - t) / bottom).clamp(0., 1.)
-        };
         let rows = self.lit.map(|ms| self.rows(ms)).unwrap_or_default();
         for (i, v) in self.list.iter().enumerate() {
             let Some(m) = &v.mask else { continue };
-            let (solid, size) = v.was;
+            let (solid, size, glow) = v.was;
+            let edge = |y: i32| self.clear(y, glow);
             let rows = if self.on == Some(i) && !self.leaving { &rows[..] } else { &[] };
             let mid = self.place(i);
             // Two steps in the mask are one pixel at full size.
