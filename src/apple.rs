@@ -48,9 +48,9 @@ pub fn start(app: String, tell: impl Fn(Side) + Send + 'static) -> Sender<Ask> {
     std::thread::spawn(move || {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let Ok(hand) = Hand::new() else { return };
+        let mut kept = vec![];
         while let Ok(ask) = from.recv() {
-            let bar = hand.bar(&windows_of(&app));
-            tell(bar.map(|b| hand.go(&b, ask)).unwrap_or_default());
+            tell(hand.go(&windows_of(&app), &mut kept, ask));
         }
     });
     to
@@ -103,6 +103,8 @@ impl Hand {
             if let Ok(u) = u.cast::<IUIAutomation2>() {
                 let _ = u.SetConnectionTimeout(2000);
                 let _ = u.SetTransactionTimeout(2000);
+                // Or every press would bring Apple Music to the front.
+                let _ = u.SetAutoSetFocus(false);
             }
             Ok(Self(u))
         }
@@ -127,9 +129,14 @@ impl Hand {
         find().unwrap_or_default()
     }
 
-    /// How the buttons stand after doing what was asked.
-    fn go(&self, bar: &IUIAutomationElement, ask: Ask) -> Side {
-        let buttons = self.buttons(bar);
+    /// How the buttons stand after doing what was asked. `kept` are the ones from the
+    /// last time, which go on working when a minimized window no longer shows them.
+    fn go(&self, windows: &[isize], kept: &mut Vec<(Which, IUIAutomationElement)>, ask: Ask) -> Side {
+        let fresh = self.bar(windows).map(|b| self.buttons(&b)).unwrap_or_default();
+        if !fresh.is_empty() {
+            *kept = fresh;
+        }
+        let buttons = &*kept;
         let get = |w: Which| buttons.iter().find(|b| b.0 == w).map(|b| &b.1);
         let (shuffle, repeat) = (get(Which::Shuffle), get(Which::Repeat));
         match ask {
@@ -185,7 +192,8 @@ pub fn describe() -> String {
     let mut out = format!("Lyric Status {}\r\n", env!("CARGO_PKG_VERSION"));
     let mut say = |s: String| out.push_str(&(s + "\r\n"));
     let all = windows_of("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App");
-    say(format!("windows: {}", all.len()));
+    let small = all.iter().filter(|w| unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(**w as _) } != 0).count();
+    say(format!("windows: {}, minimized: {small}", all.len()));
     let Ok(hand) = Hand::new() else { return "no accessibility".into() };
     let Some(bar) = hand.bar(&all) else {
         say("no player bar".into());
@@ -208,6 +216,7 @@ pub fn describe() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic, ShowWindowAsync, SW_SHOWMINNOACTIVE};
 
     #[test]
     fn knows_the_two_buttons() {
@@ -226,19 +235,30 @@ mod tests {
         let w: isize = std::env::var("STANDIN").unwrap().trim().parse().unwrap();
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let hand = Hand::new().unwrap();
-        let go = |a| {
+        let mut kept = vec![];
+        let mut go = |a, seen: bool| {
             let start = std::time::Instant::now();
-            let s = hand.go(&hand.bar(&[w]).expect("the bar"), a);
+            let s = hand.go(&[w][..seen as usize], &mut kept, a);
             println!("{s:?} in {} ms", start.elapsed().as_millis());
+            assert_ne!(unsafe { GetForegroundWindow() } as isize, w, "it came to the front");
             s
         };
-        assert_eq!(go(Ask::Look), Side { shuffle: Some(false), repeat: Some(Repeat::Off) });
-        assert_eq!(go(Ask::Shuffle(true)).shuffle, Some(true));
-        assert_eq!(go(Ask::Shuffle(true)).shuffle, Some(true), "it was on already");
-        for r in [Repeat::All, Repeat::One, Repeat::Off, Repeat::One, Repeat::Off] {
-            assert_eq!(go(Ask::Repeat(r)).repeat, Some(r));
+        // In sight, minimized, and minimized without being found again.
+        for (minimized, seen) in [(false, true), (true, true), (true, false)] {
+            if minimized {
+                unsafe { ShowWindowAsync(w as _, SW_SHOWMINNOACTIVE) };
+                std::thread::sleep(Duration::from_millis(400));
+                assert_ne!(unsafe { IsIconic(w as _) }, 0);
+            }
+            println!("minimized {minimized}, found again {}", seen && hand.bar(&[w]).is_some());
+            assert_eq!(go(Ask::Look, seen), Side { shuffle: Some(false), repeat: Some(Repeat::Off) });
+            assert_eq!(go(Ask::Shuffle(true), seen).shuffle, Some(true));
+            assert_eq!(go(Ask::Shuffle(true), seen).shuffle, Some(true), "it was on already");
+            for r in [Repeat::All, Repeat::One, Repeat::Off, Repeat::One, Repeat::Off] {
+                assert_eq!(go(Ask::Repeat(r), seen).repeat, Some(r));
+            }
+            assert_eq!(go(Ask::Shuffle(false), seen), Side { shuffle: Some(false), repeat: Some(Repeat::Off) });
         }
-        assert_eq!(go(Ask::Shuffle(false)), Side { shuffle: Some(false), repeat: Some(Repeat::Off) });
         assert!(hand.bar(&[]).is_none());
     }
 }
