@@ -1,7 +1,7 @@
 //! What is playing, from Windows' media controls. Everything here waits for
 //! Windows to speak up; nothing is asked on a schedule.
 
-use crate::{clock::Report, matching::Song, pixels::Image, sound::Sound};
+use crate::{apple::{self, Ask, Side}, clock::Report, matching::Song, music::{self, Judge, Kind, Source}, pixels::Image, sound::Sound};
 use std::{
     sync::{mpsc::{channel, Receiver, Sender}, Mutex},
     time::Duration,
@@ -11,8 +11,9 @@ use windows::{
     Foundation::TypedEventHandler,
     Media::Control::{
         GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager,
-        GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
+        GlobalSystemMediaTransportControlsSessionMediaProperties as Properties, GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
     },
+    Media::MediaPlaybackType,
     Media::MediaPlaybackAutoRepeatMode as Mode,
     Storage::Streams::{DataReader, IRandomAccessStreamReference},
     Win32::{
@@ -102,6 +103,8 @@ enum Poke {
     Song,
     /// A player paused, went on or jumped.
     Time,
+    /// How the buttons in Apple Music's own window stand.
+    Side(Side),
 }
 
 /// Starts listening. `tell` is called on a thread of its own.
@@ -195,15 +198,44 @@ impl Drop for Watched {
     }
 }
 
-/// The player to follow: the one Windows shows, unless only another one plays.
-fn choose(manager: &Manager, all: &[Watched]) -> Option<usize> {
-    let id = |s: &Session| s.SourceAppUserModelId().unwrap_or_default();
-    let current = manager.GetCurrentSession().ok().map(|s| id(&s));
-    let shown = all.iter().position(|w| Some(id(&w.0)) == current);
-    if shown.is_some_and(|i| all[i].status() == Status::Playing) {
-        return shown;
+impl Watched {
+    fn app(&self) -> String {
+        self.0.SourceAppUserModelId().unwrap_or_default().to_string()
     }
-    all.iter().position(|w| w.status() == Status::Playing).or(shown)
+    /// What it plays, as far as it can be told without the cover.
+    fn song(&self) -> Option<Song> {
+        let p = self.0.TryGetMediaPropertiesAsync().and_then(|p| p.join()).ok()?;
+        let song = described(&p, report(self, Status::Playing).1);
+        (!song.title.is_empty()).then_some(song)
+    }
+    fn source(&self, judge: &Judge, to: &Sender<Poke>) -> Source {
+        let kind = music::kind(&self.app());
+        let film = || self.0.GetPlaybackInfo().and_then(|p| p.PlaybackType()).and_then(|t| t.Value()).is_ok_and(|t| t != MediaPlaybackType::Music);
+        let player = kind == Kind::Player || kind == Kind::Files && !film();
+        let to = to.clone();
+        let proven = || self.song().is_some_and(|s| judge.is_music(&s, move || {
+            let _ = to.send(Poke::Song);
+        }));
+        Source { music: player || proven(), player, playing: self.status() == Status::Playing }
+    }
+}
+
+/// The player to follow, if any of them plays music.
+fn choose(manager: &Manager, all: &[Watched], judge: &Judge, to: &Sender<Poke>) -> Option<usize> {
+    let current = manager.GetCurrentSession().ok().map(|s| s.SourceAppUserModelId().unwrap_or_default().to_string());
+    let shown = all.iter().position(|w| Some(w.app()) == current);
+    music::choose(&all.iter().map(|w| w.source(judge, to)).collect::<Vec<_>>(), shown)
+}
+
+/// The title, artist and album.
+fn described(p: &Properties, secs: f64) -> Song {
+    let text = |s: Result<windows::core::HSTRING>| s.unwrap_or_default().to_string().trim().to_string();
+    let mut artist = text(p.Artist());
+    if artist.is_empty() {
+        artist = text(p.AlbumArtist());
+    }
+    let (artist, album) = names(&artist, text(p.AlbumTitle()));
+    Song { title: text(p.Title()), artist, album, secs }
 }
 
 fn follow(tell: &impl Fn(News)) -> Result<()> {
@@ -220,21 +252,33 @@ fn follow(tell: &impl Fn(News)) -> Result<()> {
 
     let mut all = vec![];
     let mut last: Option<(Song, String, u64)> = None;
+    let judge = Judge::default();
     let mut pokes = vec![Poke::Players];
     let (mut can, mut sound) = (Can::default(), Sound::default());
+    // Apple Music only lets these two be pressed in its window.
+    let (mut hand, mut side): (Option<Sender<Ask>>, _) = (None, Side::default());
     loop {
         if pokes.contains(&Poke::Players) {
             all = manager.GetSessions()?.into_iter().filter_map(|s| Watched::new(s, &to).ok()).collect::<Vec<_>>();
         }
         let fresh = pokes.iter().any(|p| matches!(p, Poke::Players | Poke::Song));
-        let on = choose(&manager, &all).map(|i| &all[i]);
+        let on = choose(&manager, &all, &judge, &to).map(|i| &all[i]);
+        let apple = on.map(|w| w.0.SourceAppUserModelId().unwrap_or_default().to_string()).filter(|a| apple::is_it(a));
         for p in &pokes {
             match (p, on) {
                 (Poke::Do(Order::Loud(v)), _) => sound.set(*v),
                 (Poke::Do(Order::Listen), Some(w)) => {
                     sound = Sound::of(&w.0.SourceAppUserModelId().unwrap_or_default().to_string());
                     tell(News::Loud(sound.level()));
+                    if let Some(app) = &apple {
+                        let to = to.clone();
+                        let start = || apple::start(app.clone(), move |s| {
+                            let _ = to.send(Poke::Side(s));
+                        });
+                        let _ = hand.get_or_insert_with(start).send(Ask::Look);
+                    }
                 }
+                (Poke::Side(s), _) => side = *s,
                 (Poke::Do(o @ (Order::Shuffle(_) | Order::Repeat(_))), Some(w)) => {
                     // The window already shows it as done. Not every player does what
                     // it agrees to, so a moment later it is asked how things stand.
@@ -242,6 +286,18 @@ fn follow(tell: &impl Fn(News)) -> Result<()> {
                         Order::Shuffle(v) => can.shuffle = Some(v),
                         Order::Repeat(v) => can.repeat = Some(v),
                         _ => {}
+                    }
+                    let own = w.can();
+                    let ask = match *o {
+                        Order::Shuffle(v) if own.shuffle.is_none() => Some(Ask::Shuffle(v)),
+                        Order::Repeat(v) if own.repeat.is_none() => Some(Ask::Repeat(v)),
+                        _ => None,
+                    };
+                    if let (Some(ask), Some(hand), true) = (ask, &hand, apple.is_some()) {
+                        // It says how things stand once it is done.
+                        (side.shuffle, side.repeat) = (can.shuffle, can.repeat);
+                        let _ = hand.send(ask);
+                        continue;
                     }
                     let (done, to) = (w.obey(*o), to.clone());
                     std::thread::spawn(move || {
@@ -258,7 +314,11 @@ fn follow(tell: &impl Fn(News)) -> Result<()> {
             pokes = next(&from);
             continue;
         }
-        let able = on.map_or(Can::default(), Watched::can);
+        let mut able = on.map_or(Can::default(), Watched::can);
+        if apple.is_some() {
+            able.shuffle = able.shuffle.or(side.shuffle);
+            able.repeat = able.repeat.or(side.repeat);
+        }
         if able != can {
             can = able;
             tell(News::Can(can));
@@ -315,14 +375,8 @@ fn names(artist: &str, album: String) -> (String, String) {
 
 fn tell_song(w: &Watched, status: Status, app: String, last: &mut Option<(Song, String, u64)>, tell: &impl Fn(News)) {
     let Ok(p) = w.0.TryGetMediaPropertiesAsync().and_then(|p| p.join()) else { return };
-    let text = |s: Result<windows::core::HSTRING>| s.unwrap_or_default().to_string().trim().to_string();
     let (r, secs) = report(w, status);
-    let mut artist = text(p.Artist());
-    if artist.is_empty() {
-        artist = text(p.AlbumArtist());
-    }
-    let (artist, album) = names(&artist, text(p.AlbumTitle()));
-    let song = Song { title: text(p.Title()), artist, album, secs };
+    let song = described(&p, secs);
     if song.title.is_empty() {
         if last.take().is_some() {
             tell(News::Nothing);
@@ -442,6 +496,20 @@ mod tests {
             wait(2.5);
         }
         println!("after: {:?}", seen.lock().unwrap());
+    }
+
+    /// Prints which songs count as music for a while, without touching any player.
+    /// `cargo test only_music -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn hears_only_music() {
+        let start = std::time::Instant::now();
+        listen(move |n| match n {
+            News::Song(s, _) => println!("HEARD {:.1} s: {} by {}", start.elapsed().as_secs_f32(), s.title, s.artist),
+            News::Nothing => println!("HEARD {:.1} s: nothing", start.elapsed().as_secs_f32()),
+            _ => {}
+        });
+        std::thread::sleep(Duration::from_secs(20));
     }
 
     /// Prints what the players on this PC say for a while.

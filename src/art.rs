@@ -26,10 +26,11 @@ type Offer = (Found, Art);
 /// Discord takes no longer addresses.
 const LONGEST: usize = 256;
 
-pub fn find(song: &Song) -> Option<Art> {
-    let (title, artist) = matching::readings(song).into_iter().next()?;
+/// Asks both shops at once, as neither of them has every song. The answers come in as
+/// they arrive, None for a shop that could not be reached.
+fn offers(song: &Song) -> impl Iterator<Item = Option<Vec<Offer>>> {
+    let (title, artist) = matching::readings(song).into_iter().next().unwrap_or_default();
     let words = escape(format!("{artist} {title}").trim());
-    // Neither of them has every song, so both are asked at once and the first cover wins.
     let shops: [(&str, String, fn(&str) -> Vec<Offer>); 2] = [
         ("api.deezer.com", format!("/search?limit=15&q={words}"), deezer),
         ("itunes.apple.com", format!("/search?media=music&entity=song&limit=15&term={words}"), apple),
@@ -39,12 +40,16 @@ pub fn find(song: &Song) -> Option<Art> {
         let to = to.clone();
         std::thread::spawn(move || {
             let reply = Host::new(host).and_then(|h| h.ask("GET", &path, "", ""));
-            let _ = to.send(reply.map_or(vec![], |r| read(&r.body)));
+            let _ = to.send(reply.filter(|r| r.status == 200).map(|r| read(&r.body)));
         });
     }
-    drop(to);
+    from.into_iter()
+}
+
+pub fn find(song: &Song) -> Option<Art> {
     let mut seen = vec![];
-    for offers in from {
+    // The first cover wins.
+    for offers in offers(song).flatten() {
         if let Some(art) = pick(song, &offers) {
             return Some(art);
         }
@@ -52,6 +57,18 @@ pub fn find(song: &Song) -> Option<Art> {
     }
     // Some are only there as a short clip, with the right cover all the same.
     pick(&Song { secs: 0., ..song.clone() }, &seen)
+}
+
+/// Whether a shop has this very song. None when no shop could be reached.
+pub fn sold(song: &Song) -> Option<bool> {
+    let mut reached = None;
+    for offers in offers(song).flatten() {
+        if offers.iter().any(|o| song.is_really(&o.0)) {
+            return Some(true);
+        }
+        reached = Some(false);
+    }
+    reached
 }
 
 // ---- covers that were found before ----

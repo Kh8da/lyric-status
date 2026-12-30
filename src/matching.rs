@@ -139,15 +139,31 @@ fn alike(a: &str, b: &str, whole: i32, part: i32) -> i32 {
     }
 }
 
-/// How well `f` fits, and whether it fits well enough to use without asking.
-pub fn score(song: &Song, f: &Found) -> (i32, bool) {
+/// How well the title and the artist fit.
+fn names(song: &Song, f: &Found) -> (i32, i32) {
     let (rt, ra) = (simple(&f.title), simple(&clean_artist(&f.artist)));
     let rc = simple(&clean_title(&f.title));
-    let best = readings(song).iter().map(|(t, a)| {
+    readings(song).iter().map(|(t, a)| {
         let title = alike(&rt, &simple(&song.title), 30, 0).max(alike(&rc, &simple(t), 28, 10));
         let artist = alike(&ra, &simple(a), 25, 10).max(alike(&simple(&f.artist), &simple(&song.artist), 25, 8));
         (title, artist)
-    }).max_by_key(|p| p.0 + p.1).unwrap_or_default();
+    }).max_by_key(|p| p.0 + p.1).unwrap_or_default()
+}
+
+impl Song {
+    /// Whether this is without doubt the same song. The title alone does not say much:
+    /// there is a song called "Home", and any page may be called that.
+    pub fn is_really(&self, f: &Found) -> bool {
+        let latin = |s: &str| s.chars().any(|c| c.is_ascii_alphabetic());
+        let spelled = latin(&self.artist) != latin(&f.artist);
+        // Its video may be longer than the song.
+        let sure = score(self, f).1 || score(&Song { secs: 0., ..self.clone() }, f).1;
+        sure && (names(self, f).1 > 0 || spelled)
+    }
+}
+
+/// How well `f` fits, and whether it fits well enough to use without asking.
+pub fn score(song: &Song, f: &Found) -> (i32, bool) {
     let off = if song.secs > 0. && f.secs > 0. { Some((song.secs - f.secs).abs()) } else { None };
     let length = match off {
         None => 0,
@@ -156,7 +172,7 @@ pub fn score(song: &Song, f: &Found) -> (i32, bool) {
         Some(d) if d <= 15. => 0,
         Some(_) => -12,
     };
-    let (title, artist) = best;
+    let (title, artist) = names(song, f);
     let within = |secs: f64| off.is_some_and(|d| d <= secs);
     let sure = match title {
         0 => false,

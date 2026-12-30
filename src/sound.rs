@@ -60,7 +60,7 @@ impl Sound {
 
 /// What Windows calls the app a process is from, if it came from the Store, and
 /// the name of its file.
-fn owner(process: u32) -> Option<(String, String)> {
+pub fn owner(process: u32) -> Option<(String, String)> {
     unsafe {
         let h: HANDLE = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process).ok()?;
         let (mut path, mut n) = ([0u16; 1024], 1024);
@@ -74,7 +74,7 @@ fn owner(process: u32) -> Option<(String, String)> {
 }
 
 /// Whether a process is part of the player that goes by `app`.
-fn belongs(app: &str, id: &str, exe: &str) -> bool {
+pub fn belongs(app: &str, id: &str, exe: &str) -> bool {
     let family = |s: &str| s.split('!').next().unwrap_or_default().to_lowercase();
     if app.contains('!') || !id.is_empty() {
         return family(app) == family(id);

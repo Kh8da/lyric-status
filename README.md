@@ -119,7 +119,7 @@ Install Lyric Status, open the Discord app on the same PC and play a song. The a
 
 ### Which music players does it work with?
 
-Any player that shows up in Windows' own media controls. That includes Spotify, Apple Music and music in your browser. It reads the song from Windows and not from Spotify's API, so your Spotify plan doesn't matter.
+Any player that shows up in Windows' own media controls. That includes Spotify, Apple Music and music in your browser. Videos and random sounds from websites stay out: something in your browser only counts when Deezer, Apple or LRCLib knows it as a song. It reads the song from Windows and not from Spotify's API, so your Spotify plan doesn't matter.
 
 ### Do I need my Discord token?
 
@@ -157,14 +157,14 @@ No, only on Windows.
 
 Discord only takes five changes every 20 seconds. When lines come faster than that, the second one goes in the row below, where the album usually is, so none is left out. The limit is also why Discord can't follow single words. With **Word by word** on, it gets long, slow lines in pieces instead.
 
-Songs without lyrics, or whose lyrics have no times, stay off your profile. Turn on **Show songs without lyrics** in the settings if you want them there anyway. Videos and web pages that don't name an artist still stay off.
+Songs without lyrics, or whose lyrics have no times, stay off your profile. Turn on **Show songs without lyrics** in the settings if you want them there anyway. Videos and web pages that aren't songs still stay off.
 
 ## What it stores and sends
 
 - Settings, lyrics and links to covers are kept in `%APPDATA%\LyricStatus`.
 - A token, if you add one, is encrypted by Windows for your account and only ever sent to discord.com.
 - Song names go to LRCLib to find lyrics. For the Discord card they also go to Deezer and Apple to find the cover, and to ListenBrainz to find the Spotify link.
-- Videos and web pages that don't name an artist aren't looked up unless you search for them.
+- When something plays in your browser and names an artist, its title goes to Deezer, Apple and LRCLib to check that it's a song. Pages that don't name an artist aren't looked up.
 
 ## The old version
 
