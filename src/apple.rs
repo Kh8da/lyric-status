@@ -106,18 +106,88 @@ fn which(id: &str, label: &str) -> Option<Which> {
     })
 }
 
-/// What a label says about repeat. One that names an action, like "Turn off repeat",
-/// says nothing about how it stands.
-fn told(label: &str) -> Option<Repeat> {
+/// What a label says about repeat.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Said {
+    /// How it stands, like "Repeat One". Some apps mean what a press would do.
+    Is(Repeat),
+    /// Without doubt what a press would do, like "Turn Off Repeat".
+    Does(Repeat),
+}
+
+fn told(label: &str) -> Option<Said> {
     let low = label.to_lowercase();
     let words: Vec<&str> = low.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
     let has = |any: &[&str]| words.iter().any(|w| any.contains(w));
-    match () {
-        _ if has(&["turn", "switch", "set", "enable", "disable"]) => None,
-        _ if has(&["off", "none"]) => Some(Repeat::Off),
-        _ if has(&["one", "1", "song", "track"]) => Some(Repeat::One),
-        _ if has(&["all", "on"]) => Some(Repeat::All),
-        _ => None,
+    let to = match () {
+        _ if has(&["off", "none", "disable", "stop", "don"]) => Repeat::Off,
+        _ if has(&["one", "1", "song", "track"]) => Repeat::One,
+        _ if has(&["all", "on", "playlist", "album", "enable"]) => Repeat::All,
+        // Nothing more than its name, so nothing is on.
+        _ if has(&["repeat"]) && words.iter().all(|w| ["repeat", "mode", "button"].contains(w)) => Repeat::Off,
+        _ => return None,
+    };
+    Some(if has(&["turn", "switch", "set", "enable", "disable", "stop"]) { Said::Does(to) } else { Said::Is(to) })
+}
+
+/// Everything about a button that may tell how it stands.
+#[derive(Clone, PartialEq, Debug, Default)]
+struct Face {
+    state: Option<i32>,
+    label: String,
+    status: String,
+}
+
+impl Face {
+    fn of(b: &IUIAutomationElement) -> Self {
+        Self { state: state(b).map(|s| s.0), label: label(b), status: unsafe { b.CurrentItemStatus() }.unwrap_or_default().to_string() }
+    }
+    fn said(&self) -> Option<Said> {
+        told(&self.status).or_else(|| told(&self.label))
+    }
+}
+
+/// Reads repeat off its button, and learns from what presses do where that is unclear.
+#[derive(Default)]
+struct Reader {
+    /// Its labels say what a press would do.
+    does: bool,
+    learned: Vec<(Face, Repeat)>,
+}
+
+impl Reader {
+    /// What the button itself says.
+    fn plain(&self, f: &Face) -> Option<Repeat> {
+        // The one before it is on now.
+        let before = |r: Repeat| r.next().next();
+        f.said().map(|s| match s {
+            Said::Is(r) if !self.does => r,
+            Said::Is(r) | Said::Does(r) => before(r),
+        })
+    }
+
+    fn read(&mut self, f: &Face) -> Repeat {
+        self.does |= f.state.is_none() && matches!(f.said(), Some(Said::Does(_)));
+        self.learned.iter().find(|l| l.0 == *f).map(|l| l.1).or_else(|| Self::toggled(f)).or_else(|| self.plain(f)).unwrap_or(Repeat::Off)
+    }
+
+    fn toggled(f: &Face) -> Option<Repeat> {
+        f.state.map(|s| match ToggleState(s) {
+            t if t == ToggleState_Off => Repeat::Off,
+            t if t == ToggleState_On => Repeat::All,
+            _ => Repeat::One,
+        })
+    }
+
+    /// One press, meant to lead to `to`, has turned `was` into `is`.
+    fn pressed(&mut self, was: &Face, is: &Face, to: Repeat) {
+        self.learned.retain(|l| l.0 != *is);
+        // Only where it does not say so itself.
+        if was == is || Self::toggled(is).or_else(|| self.plain(is)).is_none() {
+            self.learned.push((is.clone(), to));
+            let extra = self.learned.len().saturating_sub(6);
+            self.learned.drain(..extra);
+        }
     }
 }
 
@@ -128,8 +198,7 @@ struct Kept {
     shuffle: Option<IUIAutomationElement>,
     repeat: Option<IUIAutomationElement>,
     line: Option<IUIAutomationElement>,
-    /// Where the presses led to, for a button that does not say how it stands.
-    guess: Option<Repeat>,
+    reader: Reader,
 }
 
 struct Hand(IUIAutomation);
@@ -185,20 +254,18 @@ impl Hand {
             (Ask::Shuffle(to), Some(b), _) if mixed(b) != Some(to) => {
                 press(b, || mixed(b));
             }
-            // One press leads to the next of three.
-            (Ask::Repeat(to), _, Some(b)) if round(b).is_some() => {
-                for _ in 0..2 {
-                    if round(b) == Some(to) || !press(b, || round(b)) {
-                        break;
-                    }
+            // One click is one press, so nothing is ever skipped, whatever it says.
+            (Ask::Repeat(to), _, Some(b)) => {
+                let was = Face::of(b);
+                if press(b, || Face::of(b)) {
+                    kept.reader.pressed(&was, &Face::of(b), to);
                 }
             }
-            (Ask::Repeat(to), _, Some(b)) if push(b) => kept.guess = Some(to),
             _ => {}
         }
         Side {
             shuffle: kept.shuffle.as_ref().and_then(mixed),
-            repeat: kept.repeat.as_ref().map(|b| round(b).or(kept.guess).unwrap_or(Repeat::Off)),
+            repeat: kept.repeat.as_ref().map(|b| kept.reader.read(&Face::of(b))),
             seek: kept.line.as_ref().and_then(range).is_some(),
         }
     }
@@ -234,14 +301,6 @@ fn mixed(b: &IUIAutomationElement) -> Option<bool> {
     state(b).map(|s| s != ToggleState_Off)
 }
 
-fn round(b: &IUIAutomationElement) -> Option<Repeat> {
-    state(b).map(|s| match s {
-        _ if s == ToggleState_Off => Repeat::Off,
-        _ if s == ToggleState_On => Repeat::All,
-        _ => Repeat::One,
-    }).or_else(|| told(&label(b))).or_else(|| told(&unsafe { b.CurrentItemStatus() }.unwrap_or_default().to_string()))
-}
-
 fn push(b: &IUIAutomationElement) -> bool {
     unsafe {
         match b.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
@@ -251,13 +310,19 @@ fn push(b: &IUIAutomationElement) -> bool {
     }.is_ok()
 }
 
-/// True once `look` has changed.
+/// Presses it, and waits a moment for `look` to change. False if it cannot be pressed.
 fn press<T: PartialEq>(b: &IUIAutomationElement, look: impl Fn() -> T) -> bool {
     let was = look();
-    push(b) && (0..15).any(|_| {
+    if !push(b) {
+        return false;
+    }
+    for _ in 0..15 {
         std::thread::sleep(Duration::from_millis(50));
-        look() != was
-    })
+        if look() != was {
+            break;
+        }
+    }
+    true
 }
 
 /// What can be seen of the buttons, to find out why they do not work. Has no song names.
@@ -274,7 +339,7 @@ pub fn describe() -> String {
     };
     let line = |b: &IUIAutomationElement, label: String| {
         let (kind, class) = unsafe { (b.CurrentControlType().unwrap_or_default().0, b.CurrentClassName().unwrap_or_default()) };
-        format!("{kind} {class} {:?} {label:?} state {:?} pushes {}", id(b), state(b).map(|s| s.0), pushes(b))
+        format!("{kind} {class} {:?} {label:?} state {:?} status {:?} pushes {}", id(b), state(b).map(|s| s.0), Face::of(b).status, pushes(b))
     };
     for b in hand.all(&bar) {
         // Labels only of the buttons, as the others hold the song.
@@ -306,9 +371,51 @@ mod tests {
         assert_eq!(which("", "Repeat One"), Some(Which::Repeat));
         assert_eq!(which("RepeatButton", "Zufall"), Some(Which::Repeat));
         assert_eq!(which("TransportControl_PlayPauseStop", "Play"), None);
-        assert_eq!([told("Repeat Off"), told("Repeat All"), told("Repeat One"), told("Repeat")], [Some(Repeat::Off), Some(Repeat::All), Some(Repeat::One), None]);
-        assert_eq!([told("Turn off repeat"), told("Phone")], [None, None]);
+        let is = |r| Some(Said::Is(r));
+        assert_eq!([told("Repeat Off"), told("Repeat All"), told("Repeat One"), told("Repeat")], [is(Repeat::Off), is(Repeat::All), is(Repeat::One), is(Repeat::Off)]);
+        assert_eq!([told("Turn Off Repeat"), told("Phone"), told("Wiederholen")], [Some(Said::Does(Repeat::Off)), None, None]);
         assert!(is_it("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App") && !is_it("Spotify.exe"));
+    }
+
+    /// Clicks repeat the way the window does: always to the mode after the one it shows.
+    /// `cargo test clicks_through -- --ignored --nocapture`, with STANDIN and KIND.
+    #[test]
+    #[ignore]
+    fn clicks_through_repeat() {
+        let w: isize = std::env::var("STANDIN").unwrap().trim().parse().unwrap();
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let (hand, mut kept) = (Hand::new().unwrap(), Kept::default());
+        let mut shows = hand.go(&[w], &mut kept, Ask::Look).repeat.unwrap();
+        for i in 0..9 {
+            let to = shows.next();
+            shows = hand.go(&[w], &mut kept, Ask::Repeat(to)).repeat.unwrap();
+            println!("click {i}: wanted {to:?}, shows {shows:?}");
+        }
+    }
+
+    /// However a button is labelled, one click is one step, and what is shown is true.
+    #[test]
+    fn repeat_can_always_be_turned_off() {
+        let kinds: [(&str, [(Option<i32>, &str); 3], usize); 7] = [
+            ("states", [(None, "Repeat Off"), (None, "Repeat All"), (None, "Repeat One")], 0),
+            ("no word for off", [(None, "Repeat"), (None, "Repeat All"), (None, "Repeat One")], 0),
+            // Only once "Turn Off" shows up is it clear what these mean.
+            ("what a press does", [(None, "Repeat All"), (None, "Repeat One"), (None, "Turn Off Repeat")], 2),
+            ("always the same", [(None, "Repeat"); 3], 0),
+            ("another language", [(None, "Aus"), (None, "Alle"), (None, "Titel")], 0),
+            ("three states", [(Some(0), "Repeat"), (Some(1), "Repeat"), (Some(2), "Repeat")], 0),
+            ("two states", [(Some(0), "Repeat"), (Some(1), "Repeat"), (Some(1), "Repeat")], 0),
+        ];
+        for (name, faces, learns) in kinds {
+            let face = |i: usize| Face { state: faces[i % 3].0, label: faces[i % 3].1.into(), ..Default::default() };
+            let (mut reader, all) = (Reader::default(), [Repeat::Off, Repeat::All, Repeat::One]);
+            let mut shows = reader.read(&face(0));
+            for i in 1..12 {
+                reader.pressed(&face(i - 1), &face(i), shows.next());
+                shows = reader.read(&face(i));
+                assert!(shows == all[i % 3] || i < learns, "{name}, click {i}: shows {shows:?}");
+            }
+        }
     }
 
     /// Presses the buttons of a stand-in window, whose number is in STANDIN.
@@ -341,10 +448,7 @@ mod tests {
             }
             assert_eq!(go(Ask::Shuffle(true), seen).shuffle, Some(true));
             assert_eq!(go(Ask::Shuffle(true), seen).shuffle, Some(true), "it was on already");
-            // One that does not say how it stands only knows the next step.
-            let steps = [Repeat::All, Repeat::One, Repeat::Off, Repeat::One, Repeat::Off];
-            for r in &steps[..if std::env::var("BLIND").is_ok() { 3 } else { 5 }] {
-                let r = *r;
+            for r in [Repeat::All, Repeat::One, Repeat::Off, Repeat::All, Repeat::One, Repeat::Off] {
                 assert_eq!(go(Ask::Repeat(r), seen).repeat, Some(r));
             }
             assert_eq!(go(Ask::Shuffle(false), seen), Side { shuffle: Some(false), repeat: Some(Repeat::Off), seek: true });
