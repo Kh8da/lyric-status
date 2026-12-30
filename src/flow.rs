@@ -32,6 +32,9 @@ pub struct Flow {
     list: Vec<Verse>,
     on: Option<usize>,
     y: Spring,
+    /// Where it was when it was drawn last, and how far lines have changed since.
+    drawn: f32,
+    faded: f32,
     /// Looking elsewhere with the wheel, by this much and until then.
     away: f32,
     until: f64,
@@ -77,7 +80,7 @@ impl Flow {
             y += high + (GAP * k).round();
             v
         }).collect();
-        let mut f = Self { at, k, list, on, y: Spring::default(), away: 0., until: 0., last: 0., busy: true, leaving: false };
+        let mut f = Self { at, k, list, on, y: Spring::default(), drawn: 0., faded: 0., away: 0., until: 0., last: 0., busy: true, leaving: false };
         f.y.x = f.goal();
         f.settle();
         f
@@ -179,9 +182,12 @@ impl Flow {
         }
         let mut busy = self.y.x != to;
         let f = 1. - (-dt / 0.11).exp();
+        let mut most = 0f32;
         for i in 0..self.list.len() {
             let (a, k) = self.rest(i);
             let v = &mut self.list[i];
+            // A line grows by about as many pixels as it fades steps of brightness.
+            most = most.max((a - v.a).abs() * f).max((k - v.k).abs() * f * 4.);
             v.a += (a - v.a) * f;
             v.k += (k - v.k) * f;
             if (v.a - a).abs() < 0.003 && (v.k - k).abs() < 0.0002 {
@@ -193,7 +199,13 @@ impl Flow {
         if !busy {
             self.last = 0.;
         }
-        true
+        // Gliding to a stop, it moves too little to see from one frame to the next.
+        self.faded += most;
+        let seen = !busy || (self.y.x - self.drawn).abs() >= 0.08 || self.faded >= 0.006;
+        if seen {
+            (self.drawn, self.faded) = (self.y.x, 0.);
+        }
+        seen
     }
 
     pub fn moving(&self) -> bool {

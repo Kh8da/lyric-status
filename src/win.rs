@@ -94,6 +94,13 @@ pub fn watch_leave(h: HWND) {
     unsafe { TrackMouseEvent(&mut t) };
 }
 
+/// Whether any of the window, which fills `r`, shows between the others.
+pub fn in_sight(h: HWND, r: Rect) -> bool {
+    const N: i32 = 6;
+    let at = |i: i32| POINT { x: r.l + r.w() * (i % N * 2 + 1) / (N * 2), y: r.t + r.h() * (i / N * 2 + 1) / (N * 2) };
+    unsafe { IsIconic(h) == 0 && (0..N * N).any(|i| WindowFromPoint(at(i)) == h) }
+}
+
 /// The part of the monitor at `p` that the taskbar leaves free.
 pub fn work_area(p: (i32, i32)) -> Rect {
     unsafe {

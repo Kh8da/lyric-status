@@ -115,6 +115,8 @@ struct State {
     down: Option<Id>,
     focus: Option<Id>,
     motion: bool,
+    /// Other windows hide it, so moving would be for nobody.
+    hidden: bool,
     last: f64,
 
     shown: Shown,
@@ -193,6 +195,7 @@ pub fn open(page: Page) {
 /// Shows whatever has changed about the song or the settings.
 pub fn refresh() {
     if let Some(s) = state() {
+        s.hidden = !win::in_sight(OPEN.get(), s.card.f.rect);
         s.take(snapshot(&app::now()), config::get());
         s.timers(OPEN.get());
         s.card.f.ask(OPEN.get());
@@ -330,7 +333,7 @@ impl State {
         let none = Rc::new(Image::default());
         let mut s = Self {
             card, page: Page::Now, slide: None, enter: Anim::still(1.), t: 1., back: false, was: Page::Now,
-            hover: None, glow: Glow::default(), down: None, focus: None, motion: ui::motion(), last: ui::now(),
+            hover: None, glow: Glow::default(), down: None, focus: None, motion: ui::motion(), hidden: false, last: ui::now(),
             shown: Shown::default(), gone: None, swap: Anim::still(1.), swapped: 1., cover: None, old_cover: None,
             flow: Flow::new(b, 1., &[], None), old_flow: None,
             back_from: none.clone(), back_to: none, back_t: Anim::still(1.), back_at: 0., tint: cfg.tint,
@@ -489,16 +492,16 @@ impl State {
             flow.enter();
             let mut gone = std::mem::replace(&mut self.flow, flow);
             gone.leave();
-            self.old_flow = Some(gone).filter(|g| self.motion && !g.is_empty());
+            self.old_flow = Some(gone).filter(|g| self.moves() && !g.is_empty());
         } else if a.on != b.on {
             self.flow.sing(b.on);
         }
         if other_song || other_cover || a.words != b.words {
             let cover = self.fit_cover();
             self.old_cover = std::mem::replace(&mut self.cover, cover);
-            self.swap = if self.motion { Anim::play(0., 1., now, 0.32) } else { Anim::still(1.) };
+            self.swap = if self.moves() { Anim::play(0., 1., now, 0.32) } else { Anim::still(1.) };
             self.swapped = self.swap.at(now);
-            self.gone = Some(old).filter(|_| self.motion);
+            self.gone = Some(old).filter(|_| self.moves());
             let parts = [self.song_at(), self.flow_at(), self.time_at(), self.strip_at()];
             self.card.f.touch(parts);
             if self.page == Page::Find {
@@ -518,7 +521,7 @@ impl State {
             let at = self.back_t.at(now);
             self.back_from = if at < 1. { Rc::new(ui::between(&self.back_from, &self.back_to, at)) } else { self.back_to.clone() };
             self.back_to = next;
-            self.back_t = if self.motion { Anim::play(0., 1., now, 0.7) } else { Anim::still(1.) };
+            self.back_t = if self.moves() { Anim::play(0., 1., now, 0.7) } else { Anim::still(1.) };
         }
         if cfg != self.cfg {
             self.cfg = cfg;
@@ -653,7 +656,8 @@ impl State {
             }
         }
         let on_now = self.page == Page::Now;
-        let flows = self.flow.step(now, self.motion) | self.old_flow.as_mut().is_some_and(|f| f.step(now, self.motion));
+        let moves = self.moves();
+        let flows = self.flow.step(now, moves) | self.old_flow.as_mut().is_some_and(|f| f.step(now, moves));
         self.flow.prepare();
         if self.old_flow.as_ref().is_some_and(|f| !f.moving()) {
             self.old_flow = None;
@@ -712,6 +716,11 @@ impl State {
         let rects: Vec<Rect> = items.iter().map(|i| i.0).collect();
         parts.extend(self.glow.step(now, &rects));
         self.card.f.touch(parts);
+    }
+
+    /// Whether anyone would see things move.
+    fn moves(&self) -> bool {
+        self.motion && !self.hidden
     }
 
     fn moving(&self) -> bool {
@@ -1317,6 +1326,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             return 0;
         }
         WM_MOUSEMOVE => {
+            s.hidden = false;
             let p = s.card.f.local(l);
             win::watch_leave(h);
             if s.down == Some(Id::Field) {
