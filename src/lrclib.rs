@@ -82,7 +82,9 @@ pub fn find(song: &Song) -> Result<Option<Found>, Trouble> {
 pub fn search(words: &str, song: &Song) -> Result<Vec<Found>, Trouble> {
     let host = Host::new("lrclib.net").ok_or(Trouble::Offline)?;
     let all = ask(&host, &format!("q={}", escape(words)))?;
-    Ok(if song.title.is_empty() { all } else { matching::rank(song, all) })
+    // Looking for something else entirely: LRCLib knows best.
+    let same = !song.title.is_empty() && matching::simple(words).contains(&matching::simple(&matching::clean_title(&song.title)));
+    Ok(if same { matching::rank(song, all) } else { all })
 }
 
 #[cfg(test)]

@@ -22,7 +22,7 @@ It works with any player that shows up in Windows' own media controls, including
 
 - Settings and lyrics are kept in `%APPDATA%\LyricStatus`.
 - A token, if you add one, is encrypted by Windows for your account and only ever sent to discord.com.
-- Song names go to LRCLib to find lyrics. Videos and web pages that don't name an artist aren't looked up unless you search for them.
+- Song names go to LRCLib to find lyrics, and to Deezer to find the cover for your Discord activity. Videos and web pages that don't name an artist aren't looked up unless you search for them.
 
 ## Building it
 

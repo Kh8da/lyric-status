@@ -33,6 +33,8 @@ pub struct Said {
     pub line: String,
     pub title: String,
     pub artist: String,
+    /// Where its cover is on the web, if that is known.
+    pub cover: String,
     /// When the song began and ends, in milliseconds since 1970. 0 while paused.
     pub from: i64,
     pub to: Option<i64>,
@@ -43,7 +45,7 @@ pub struct Said {
 impl Said {
     /// True when Discord would show the same thing.
     fn same(&self, o: &Said) -> bool {
-        self.line == o.line && self.title == o.title && self.artist == o.artist && (self.from - o.from).abs() < 2000
+        self.line == o.line && self.title == o.title && self.artist == o.artist && self.cover == o.cover && (self.from - o.from).abs() < 2000
     }
 }
 
@@ -312,9 +314,10 @@ fn activity(s: &Said) -> String {
     let by = if s.artist.is_empty() { s.title.clone() } else { format!("{} · {}", s.title, s.artist) };
     let end = s.to.map_or(String::new(), |t| format!(",\"end\":{t}"));
     let times = if s.from == 0 { String::new() } else { format!(",\"timestamps\":{{\"start\":{}{end}}}", s.from) };
+    let cover = if s.cover.is_empty() { String::new() } else { format!(",\"assets\":{{\"large_image\":{}}}", quote(&s.cover)) };
     // 2 is "Listening to", and the other 2 puts the line behind it.
     format!(
-        "{{\"type\":2,\"status_display_type\":2,\"details\":{},\"state\":{}{times}}}",
+        "{{\"type\":2,\"status_display_type\":2,\"details\":{},\"state\":{}{times}{cover}}}",
         quote(&fit(&s.line)), quote(&fit(&by))
     )
 }
@@ -584,12 +587,13 @@ mod tests {
 
     #[test]
     fn activities_are_valid() {
-        let s = Said { line: "He said \"go\"\\".into(), title: "T".into(), artist: String::new(), from: 1000, to: Some(5000), until: None };
+        let s = Said { line: "He said \"go\"\\".into(), title: "T".into(), artist: String::new(), cover: "https://a.test/c.jpg".into(), from: 1000, to: Some(5000), until: None };
         let j = Json::parse(&activity(&s)).unwrap();
         assert_eq!(j.str("details"), Some("He said \"go\"\\"));
         assert_eq!(j.get("timestamps").unwrap().num("end"), Some(5000.));
         let paused = Json::parse(&activity(&Said { to: None, from: 0, ..s })).unwrap();
         assert_eq!(paused.get("timestamps"), None);
+        assert_eq!(paused.get("assets").and_then(|a| a.str("large_image")), Some("https://a.test/c.jpg"));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod art;
 mod card;
 mod clip;
 mod clock;

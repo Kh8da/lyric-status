@@ -2,7 +2,7 @@
 //! passes each line on to Discord, the window and the tray.
 
 use crate::{
-    clip, config,
+    art, clip, config,
     clock::{Clock, Report},
     discord::{self, Said, Way},
     geom::Rect,
@@ -40,6 +40,7 @@ const WM_NEWS: u32 = WM_APP + 3;
 const WM_FOUND: u32 = WM_APP + 4;
 const WM_HITS: u32 = WM_APP + 5;
 const WM_DISCORD: u32 = WM_APP + 6;
+const WM_ART: u32 = WM_APP + 7;
 
 /// Enter on the tray icon. Missing from windows-sys.
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
@@ -70,6 +71,8 @@ pub struct Now {
     /// Changes with every song.
     pub turn: u32,
     pub cover: Option<Rc<Image>>,
+    /// Where the same cover is on the web, once someone has asked.
+    pub web_cover: Option<String>,
     pub clock: Clock,
     pub words: Words,
     pub lines: Rc<Vec<Line>>,
@@ -88,6 +91,7 @@ thread_local! {
 /// The song that lyrics are wanted for, so older lookups can stop early.
 static TURN: AtomicU32 = AtomicU32::new(0);
 static SEARCH: AtomicU32 = AtomicU32::new(0);
+static COVER: AtomicU32 = AtomicU32::new(0);
 /// Held during a request, so LRCLib only ever gets one at a time.
 static ASKING: Mutex<()> = Mutex::new(());
 
@@ -212,7 +216,7 @@ fn new_song(song: Song, r: Report, t: f64) {
             return !late;
         }
         n.clock.restart(r, t, first);
-        (n.song, n.cover, n.on) = (song.clone(), None, None);
+        (n.song, n.cover, n.web_cover, n.on) = (song.clone(), None, None, None);
         n.turn += 1;
         false
     });
@@ -273,7 +277,7 @@ fn wanted(n: &Now, c: &config::Config) -> Option<Said> {
         Some(l) if c.title => format!("{} · {l}", n.song.title),
         Some(l) => l.into(),
     };
-    let mut s = Said { line, title: n.song.title.clone(), artist: n.song.artist.clone(), ..Default::default() };
+    let mut s = Said { line, title: n.song.title.clone(), artist: n.song.artist.clone(), cover: n.web_cover.clone().unwrap_or_default(), ..Default::default() };
     if n.clock.playing {
         s.from = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64) - at as i64;
         s.to = (n.song.secs > 0.).then(|| s.from + (n.song.secs * 1000.) as i64);
@@ -286,7 +290,12 @@ fn wanted(n: &Now, c: &config::Config) -> Option<Said> {
 
 /// Passes the line on to Discord and the tray's panel.
 fn tell() {
-    discord::show(wanted(&now(), &config::get()));
+    let (n, c) = (now(), config::get());
+    let want = wanted(&n, &c);
+    if want.is_some() && !c.status && n.web_cover.is_none() {
+        find_cover(&n);
+    }
+    discord::show(want);
     note::sing(playing);
 }
 
@@ -304,6 +313,22 @@ pub fn shown(n: &Now) -> (String, bool) {
         _ => "Nothing, this song has no lyrics",
     };
     (why.into(), false)
+}
+
+/// Looks for the cover on the web, once for each song.
+fn find_cover(n: &Now) {
+    NOW.with(|n| n.borrow_mut().web_cover = Some(String::new()));
+    let (main, turn, song) = (MAIN.get() as usize, n.turn, n.song.clone());
+    COVER.store(turn, SeqCst);
+    std::thread::spawn(move || {
+        // Not for songs that are only skipped past.
+        std::thread::sleep(Duration::from_millis(700));
+        if COVER.load(SeqCst) == turn {
+            if let Some(url) = art::find(&song) {
+                send(main, WM_ART, (turn, url));
+            }
+        }
+    });
 }
 
 // ---- lyrics ----
@@ -509,6 +534,13 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             let (turn, r) = *Box::from_raw(l as *mut (u32, Result<Vec<Found>, Trouble>));
             if turn == SEARCH.load(SeqCst) {
                 view::hits(r);
+            }
+        }
+        WM_ART => {
+            let (turn, url) = *Box::from_raw(l as *mut (u32, String));
+            if NOW.with(|n| n.borrow().turn == turn) {
+                NOW.with(|n| n.borrow_mut().web_cover = Some(url));
+                tell();
             }
         }
         WM_DISCORD => {

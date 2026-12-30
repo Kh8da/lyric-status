@@ -1513,7 +1513,7 @@ mod tests {
         clock.restart(Report { at: 30_000., age: 0., playing: false, rate: 1., stamp: 1 }, ui::now() * 1000., true);
         Now {
             song: Song { title: title.into(), artist: artist.into(), secs: 208., ..Default::default() },
-            turn: 1 + persian as u32, cover: Some(cover(!persian)), clock, words: Words::Here,
+            turn: 1 + persian as u32, cover: Some(cover(!persian)), web_cover: None, clock, words: Words::Here,
             on: lrc::at(&lines, 30_000.), lines: Rc::new(lines), discord: None,
         }
     }
