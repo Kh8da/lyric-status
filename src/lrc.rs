@@ -1,0 +1,170 @@
+//! Reading lyrics, with or without times, and finding the line for a moment.
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Line {
+    /// Milliseconds from the start of the song.
+    pub at: u32,
+    pub text: String,
+}
+
+/// Stands for a stretch without words.
+pub const BREAK: &str = "♪";
+/// How far apart lines without times are put.
+const STEP: u32 = 3000;
+
+/// Milliseconds in a tag's inside such as `1:02.5`, `01:02.503` or `01:02:50`.
+fn stamp(s: &str) -> Option<u32> {
+    let (m, rest) = s.split_once(':')?;
+    let (sec, frac) = rest.split_once(['.', ':']).unwrap_or((rest, "0"));
+    let digits = |s: &str, most: usize| !s.is_empty() && s.len() <= most && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(m, 3) || !digits(sec, 2) || !digits(frac, 6) {
+        return None;
+    }
+    let frac = (format!("0.{frac}").parse::<f64>().ok()? * 1000.).round() as u32;
+    Some((m.parse::<u32>().ok()? * 60 + sec.parse::<u32>().ok()?) * 1000 + frac)
+}
+
+/// Takes `<00:12.34>` word times out of a line.
+fn without_word_times(s: &str) -> String {
+    let (mut o, mut rest) = (String::new(), s);
+    while let Some(i) = rest.find('<') {
+        let end = rest[i..].find('>').filter(|n| stamp(&rest[i + 1..i + n]).is_some());
+        let n = end.map_or(1, |n| n + 1);
+        o.push_str(&rest[..if end.is_some() { i } else { i + 1 }]);
+        rest = &rest[i + n..];
+    }
+    o + rest
+}
+
+/// Lines with times, in order. Empty when the text has none.
+pub fn synced(text: &str) -> Vec<Line> {
+    let mut out: Vec<Line> = vec![];
+    let mut offset = 0i64;
+    for l in text.trim_start_matches('\u{feff}').lines() {
+        let (mut rest, mut times) = (l.trim(), vec![]);
+        // One line may carry several times, for a chorus.
+        while let Some((tag, after)) = rest.strip_prefix('[').and_then(|r| r.split_once(']')) {
+            match stamp(tag.trim()) {
+                Some(t) => times.push(t),
+                None => {
+                    if let Some(v) = tag.strip_prefix("offset:").and_then(|v| v.trim().parse::<i64>().ok()) {
+                        offset = v.clamp(-60_000, 60_000);
+                    }
+                    if times.is_empty() {
+                        break;
+                    }
+                }
+            }
+            rest = after.trim_start();
+        }
+        if times.is_empty() {
+            continue;
+        }
+        let words = without_word_times(rest).split_whitespace().collect::<Vec<_>>().join(" ");
+        let words = if words.is_empty() { BREAK.to_string() } else { words };
+        out.extend(times.into_iter().map(|at| Line { at, text: words.clone() }));
+    }
+    // A positive offset means the words should come sooner.
+    out.iter_mut().for_each(|l| l.at = (l.at as i64 - offset).max(0) as u32);
+    out.sort_by_key(|l| l.at);
+    out
+}
+
+/// Lines without times, spread evenly.
+pub fn plain(text: &str) -> Vec<Line> {
+    let words = text.trim_start_matches('\u{feff}').lines().map(str::trim).filter(|l| !l.is_empty());
+    words.enumerate().map(|(i, t)| Line { at: i as u32 * STEP, text: t.into() }).collect()
+}
+
+/// Whatever someone pasted.
+pub fn read(text: &str) -> Vec<Line> {
+    let l = synced(text);
+    if l.is_empty() { plain(text) } else { l }
+}
+
+pub fn write(lines: &[Line]) -> String {
+    lines.iter().map(|l| {
+        // Hundredths are what every player reads, thousandths keep it exact.
+        format!("[{:02}:{:02}.{:03}] {}\r\n", l.at / 60_000, l.at / 1000 % 60, l.at % 1000, if l.text == BREAK { "" } else { &l.text })
+    }).collect()
+}
+
+/// The line being sung at `ms`, if the singing has begun.
+pub fn at(lines: &[Line], ms: f64) -> Option<usize> {
+    lines.partition_point(|l| l.at as f64 <= ms).checked_sub(1)
+}
+
+/// True for text that runs from right to left, even with a few Latin words in it.
+pub fn rtl(text: &str) -> bool {
+    let (mut right, mut left) = (0, 0);
+    for c in text.chars() {
+        match c as u32 {
+            0x590..=0x8FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFC | 0x1_E800..=0x1_EFFF => right += 1,
+            _ if c.is_alphabetic() => left += 1,
+            _ => {}
+        }
+    }
+    right * 5 > (right + left) * 2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn times(t: &str) -> Vec<u32> {
+        synced(t).iter().map(|l| l.at).collect()
+    }
+
+    #[test]
+    fn reads_every_usual_way_to_write_a_time() {
+        assert_eq!(times("[0:05.00] a\n[00:09.5]b\n[1:02]c\n[01:03:25] d\n[100:00.123]e"), [5000, 9500, 62_000, 63_250, 6_000_123]);
+        assert_eq!(times("[1:2:3:4] a\n[aa:bb] b\n[:] c\n[1234:00.0] d\n[0:123.0] e"), [0u32; 0]);
+    }
+
+    #[test]
+    fn keeps_the_words_as_they_were() {
+        let l = synced("\u{feff}[ti:Song]\r\n[ar:Someone]\r\n[00:01.00]  Hello,  [world]  \r\n[00:02.00]\r\n[00:03.00] <00:03.10>One <00:03.50> two <3\r\nno time here");
+        let words: Vec<&str> = l.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(words, ["Hello, [world]", BREAK, "One two <3"]);
+        assert_eq!(synced("[00:01.00] بمیرم من")[0].text, "بمیرم من");
+    }
+
+    #[test]
+    fn repeated_lines_and_offsets() {
+        assert_eq!(times("[00:10.00][00:50.00]chorus\n[00:20.00]verse"), [10_000, 20_000, 50_000]);
+        assert_eq!(times("[offset:+500]\n[00:10.00]a\n[00:00.20]b"), [0, 9500]);
+        assert_eq!(times("[offset:-500]\n[00:10.00]a"), [10_500]);
+    }
+
+    #[test]
+    fn text_without_times_is_spread_evenly() {
+        let l = read("one\r\n\r\n  two \nthree");
+        assert_eq!(l, plain("one\ntwo\nthree"));
+        assert_eq!(l.iter().map(|l| l.at).collect::<Vec<_>>(), [0, 3000, 6000]);
+        assert!(read(" \r\n \n").is_empty());
+    }
+
+    #[test]
+    fn written_lyrics_read_back_the_same() {
+        let l = synced("[00:00.01]a\n[00:59.999]\n[61:07.120]گفتی چراغ‌ها\n[61:08]b");
+        assert_eq!(synced(&write(&l)), l);
+    }
+
+    #[test]
+    fn finds_the_line_for_a_moment() {
+        let l = synced("[00:01.00]a\n[00:02.00]b\n[00:02.00]c\n[00:04.00]d");
+        let on = |ms| at(&l, ms);
+        assert_eq!([on(-5.), on(0.), on(999.9), on(1000.), on(1999.), on(2000.), on(3999.), on(9e9)], [None, None, None, Some(0), Some(0), Some(2), Some(2), Some(3)]);
+        assert_eq!(at(&[], 5.), None);
+    }
+
+    #[test]
+    fn knows_which_way_text_runs() {
+        for t in ["بمیرم من", "שלום", "ساقی (Remix)", "«سلام!» 12"] {
+            assert!(rtl(t), "{t}");
+        }
+        for t in ["", "♪", "Hello", "Hello سلام my friend", "夜の灯り", "123"] {
+            assert!(!rtl(t), "{t}");
+        }
+    }
+}
