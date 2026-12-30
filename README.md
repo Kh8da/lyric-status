@@ -1,29 +1,30 @@
-<p align="center"><img src="docs/hero.webp" width="900" alt="The Lyric Status window next to the card it puts on a Discord profile. The song is teeth by blair."></p>
+<h1 align="center">Lyric Status: live song lyrics on your Discord profile</h1>
+
+<p align="center"><img src="docs/hero.webp" width="900" alt="Lyric Status: play a song and your friends read along on Discord. The app window shows teeth by blair, next to the Discord card with the same line."></p>
+
+**Lyric Status is a free Windows app that shows the lyrics of the song you're playing on your Discord profile, line by line as it's sung.** It works with Spotify, Apple Music, music in your browser and any other player that shows up in Windows' media controls. It doesn't need a Discord token, a Spotify API key or an account. The whole app is one file of about 1 MB, written in Rust.
 
 <p align="center">
-Lyric Status shows the lyrics of the song you are playing on your Discord profile, line by line.<br>
-It's one small Windows program, about 1 MB, and there's nothing else to install.
+<a href="#getting-started"><b>Get started</b></a> &nbsp;·&nbsp; <a href="#every-feature"><b>Every feature</b></a> &nbsp;·&nbsp; <a href="#questions-and-answers"><b>Questions and answers</b></a> &nbsp;·&nbsp; <a href="#what-it-stores-and-sends"><b>Privacy</b></a>
 </p>
 
 <p align="center">
 <a href="https://bunq.me/pouvid?description=Donate"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/donate-dark.svg"><img src="docs/donate-light.svg" width="148" height="46" alt="Donate"></picture></a>
 </p>
 
-## Word by word
+<p align="center"><img src="docs/words.webp" width="900" alt="Lights up word by word: each word of the lyrics shines the moment it is sung"></p>
 
-<p align="center"><img src="docs/words.webp" width="900" alt="Words lighting up in the window as they are sung"></p>
+With **Word by word** on, the words in the window light up one after another, like on a karaoke screen. Some songs on LRCLib have exact times for every word. For the rest, the app works them out from the length of the words and the times of the lines, so expect it to be a little off here and there. This part is still in beta, and it's off until you turn it on in the settings.
 
-Lines glide by with the song, and with **Word by word** on, each word lights up as it's sung. Some songs on LRCLib have exact times for every word. For the rest, the app works them out from the length of the words and the times of the lines, so expect it to be a little off here and there. This part is still in beta.
+<p align="center"><img src="docs/click.webp" width="900" alt="Click the cover, hear the song: a click on the cover in the Discord card opens the song"></p>
 
-## Colours from the cover
+People who see your card can click the cover to open the song. The app looks for it on Spotify first. If no Spotify link turns up, the cover opens the song on Deezer or Apple Music.
 
-<p align="center"><img src="docs/colours.webp" width="900" alt="The window in blue for teeth by blair and in dark red for Teeth (Interlude) by XXXTENTACION"></p>
+<p align="center"><img src="docs/colours.webp" width="900" alt="Every cover sets the mood: the window changes from blue to red as the next song starts"></p>
 
-The window takes its colours from the cover of the song, so it looks different with every album. You can turn that off in the settings.
+The window takes its colours from the cover, so it looks different with every album. When the next song starts, they fade over. You can turn that off in the settings.
 
-## Sync lyrics yourself
-
-<p align="center"><img src="docs/sync.webp" width="900" alt="’O sole mio by Enrico Caruso, first without times and then on the page for tapping along"></p>
+<p align="center"><img src="docs/sync.webp" width="900" alt="No times? Tap along. Pressing Space as each line of ’O sole mio starts gives the lyrics their times"></p>
 
 Some lyrics come without times, so the app can show them but doesn't know which line is being sung. You can add the times by tapping along:
 
@@ -31,19 +32,17 @@ Some lyrics come without times, so the app can show them but doesn't know which 
 2. Press **Sync with the song**. It starts again from the beginning if your player allows that.
 3. Press Space as each line starts. To time every word, switch to **Word by word** first and press Space on each word.
 
-Backspace takes back your last tap. If you stop halfway, your taps are kept and you can carry on later. To redo lyrics that already have times, right-click them and choose **Sync again by tapping**.
+Backspace takes back your last tap. If you stop halfway, your taps are kept and you can carry on later. To redo lyrics that already have times, right-click them and choose **Sync again by tapping**. The result is an ordinary `.lrc` file in the app's `lyrics` folder, and the app uses it every time you play that song.
 
-The result is an ordinary `.lrc` file in the app's `lyrics` folder, and the app uses it every time you play that song.
+<p align="center"><img src="docs/find.webp" width="900" alt="Wrong lyrics? Pick others: the search page and the settings of Lyric Status"></p>
 
-## Find other lyrics, change the settings
-
-<p align="center"><img src="docs/pages.webp" width="900" alt="The search page and the settings"></p>
+If the app picked the wrong version, press the magnifying glass. You can search by title, artist or a line you remember, and each result says whether it has times. Your choice is saved for that song.
 
 ## Every feature
 
 **On Discord**
 
-- A card with the song, the current line, the album, the cover and a progress bar
+- A card (Discord calls it an activity, or Rich Presence) with the song, the current line, the album, the cover and a progress bar
 - The current line next to your name in the member list, unless you've set a custom status
 - Click the cover to open the song on Spotify. If no Spotify link turns up, it opens Deezer or Apple Music
 - A **Get Lyric Status** button that other people see on your card
@@ -84,6 +83,8 @@ Not every player allows all of that. Apple Music, for one, doesn't let other pro
 
 ## Getting started
 
+Lyric Status is made for Windows 10 and 11, 64-bit, and needs the Discord app on the same PC.
+
 There's no ready-made download of this version yet, so you build it yourself. You need Rust and the Visual Studio C++ build tools.
 
 ```
@@ -97,6 +98,40 @@ cargo build --release
 3. Play a song.
 
 `cargo test` runs the tests and saves pictures of every window in `target\look`.
+
+## Questions and answers
+
+### How do I show song lyrics on my Discord profile?
+
+Run Lyric Status, open the Discord app on the same PC and play a song. The app finds the lyrics by itself and puts the current line on your profile. There's nothing to set up.
+
+### Which music players does it work with?
+
+Any player that shows up in Windows' own media controls. That includes Spotify, Apple Music and music in your browser. It reads the song from Windows and not from Spotify's API, so your Spotify plan doesn't matter.
+
+### Do I need my Discord token?
+
+No. The card on your profile goes through the Discord app on your PC, the same way games show what you're playing. Only the optional **Custom status** needs a token, and it's off by default.
+
+### Can it get my Discord account banned?
+
+The card uses the feature Discord made for this. The optional **Custom status** is different: Discord's rules forbid automating your account with a token, and it can get you banned. The app warns you before you turn it on.
+
+### Where do the lyrics come from?
+
+From [LRCLib](https://lrclib.net), a free and open lyrics library. If a song isn't there, you can paste the lyrics and sync them yourself.
+
+### Why does my song have no lyrics?
+
+LRCLib may not have it, or may know it under another name. Press the magnifying glass and search for it with fewer words, or paste your own.
+
+### Is it free?
+
+Yes. It's open source under the MIT License, and there are no ads. If you like it, you can donate any amount you want.
+
+### Does it work on Mac or Linux?
+
+No, only on Windows.
 
 ## Activity or custom status
 
@@ -119,8 +154,14 @@ Songs without lyrics, or whose lyrics have no times, stay off your profile. Turn
 
 Version 1 ran on Node.js and opened in the browser. It's still here under the [v1.0.0 tag](https://github.com/Kh8da/lyric-status/tree/v1.0.0).
 
+## More from Kh8da
+
+- [Snap](https://github.com/Kh8da/Snap): a tiny screenshot tool for Windows
+- [unhidden](https://github.com/Kh8da/unhidden): switch to any Steam account saved on your PC, including the ones Steam hides
+- [BestMessageLogger](https://github.com/Kh8da/BestMessageLogger): a Vencord plugin that shows deleted and edited Discord messages
+
 <p align="center">
 <a href="https://bunq.me/pouvid?description=Donate"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/donate-dark.svg"><img src="docs/donate-light.svg" width="148" height="46" alt="Donate"></picture></a>
 </p>
 
-<p align="center">Made by <a href="https://kh8da.com">Kh8da</a>. MIT License. The songs and covers in the pictures belong to their owners.</p>
+<p align="center">Made by <a href="https://kh8da.com">Kh8da</a>. MIT License. The songs and covers in the pictures belong to their owners.<br>Not affiliated with Discord, Spotify, Apple or Deezer.</p>
