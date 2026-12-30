@@ -13,6 +13,7 @@ use crate::{
     list::Scroll,
     lrc::Line,
     lrclib::Trouble,
+    media::Repeat,
     matching::{self, Found},
     menu::{self, Entry},
     pixels::Image,
@@ -66,9 +67,11 @@ enum Id {
     Tap,
     Done,
     Time,
+    Shuffle,
     Previous,
     Play,
     Next,
+    Repeat,
     Mute,
     Loud,
     OnOff,
@@ -102,13 +105,29 @@ struct Switch {
 struct Shown {
     now: Now,
     at: String,
-    all: String,
+    /// What is left of it. Empty when nobody knows.
+    left: String,
     part: f32,
     how: String,
     line: String,
     /// False when `line` says why there is none.
     live: bool,
 }
+
+/// A small movement of its own, from 0 to 1, and how far it was last drawn.
+struct Move {
+    anim: Anim,
+    drawn: f32,
+}
+
+/// Which is which: the button being pressed, the skip arrows moving on, the
+/// lights of shuffle and repeat, and the loudness opening up.
+const PUSH: usize = 0;
+const BACK: usize = 1;
+const NEXT: usize = 2;
+const MIXED: usize = 3;
+const ROUND: usize = 4;
+const LOUD: usize = 5;
 
 /// Lyrics that are being given their times.
 struct Desk {
@@ -145,6 +164,15 @@ struct State {
     motion: bool,
     /// The time or the loudness, while the mouse has hold of it.
     held: Option<(Id, f32)>,
+    moves: [Move; 6],
+    /// The button that `PUSH` is about.
+    pushed: Option<Id>,
+    /// Whether the loudness is open, and since when nobody needs it to be.
+    wide: bool,
+    idle: Option<f64>,
+    /// The colour of the window behind the loudness.
+    tone: u32,
+
     /// From paused, 0, to playing, 1.
     beat: Anim,
     beat_drawn: f32,
@@ -255,6 +283,11 @@ fn clock_text(ms: f64) -> String {
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
 }
 
+/// The time that is left. It counts down in step with the time that has passed.
+fn left_text(at: f64, all: f64) -> String {
+    if all > 0. { format!("-{}", clock_text((all / 1000.).floor() * 1000. - (at / 1000.).max(0.).floor() * 1000.)) } else { String::new() }
+}
+
 fn snapshot(now: &Now) -> Shown {
     use discord::State::*;
     let c = config::get();
@@ -273,10 +306,9 @@ fn snapshot(now: &Now) -> Shown {
         _ if c.status => "Your custom status",
         _ => "Listening to",
     };
-    let all = now.song.secs * 1000.;
     let mut s = Shown {
         how: how.into(), live: live && trouble.is_none(), line: trouble.map_or(line, Into::into), now: now.clone(),
-        all: if all > 0. { clock_text(all) } else { String::new() }, ..Default::default()
+        ..Default::default()
     };
     s.time();
     s
@@ -290,6 +322,7 @@ impl Shown {
         let (text, part) = (clock_text(at), if all > 0. { (at / all) as f32 } else { 0. });
         let new = text != self.at || (part - self.part).abs() > 0.0003;
         if new {
+            self.left = left_text(at, all);
             (self.at, self.part) = (text, part);
         }
         new
@@ -375,7 +408,11 @@ impl State {
         let mut s = Self {
             card, page: Page::Now, slide: None, enter: Anim::still(1.), t: 1., back: false, was: Page::Now,
             hover: None, glow: Glow::default(), down: None, focus: None, motion: ui::motion(),
-            held: None, beat: Anim::gliding(beat), beat_drawn: beat, before: 0.5, hidden: false, last: ui::now(),
+            held: None, pushed: None, wide: false, idle: None, tone: 0,
+            moves: [false, false, false, shown.now.can.shuffle == Some(true), shown.now.can.repeat.is_some_and(|r| r != Repeat::Off), false].map(|on| {
+                Move { anim: Anim::still(on as u8 as f32), drawn: on as u8 as f32 }
+            }),
+            beat: Anim::gliding(beat), beat_drawn: beat, before: 0.5, hidden: false, last: ui::now(),
             shown: Shown::default(), gone: None, swap: Anim::still(1.), swapped: 1., cover: None, old_cover: None,
             flow: Flow::new(b, 1., &[], None), old_flow: None, desk: None, tapped: 0.,
             back_from: none.clone(), back_to: none, back_t: Anim::still(1.), back_at: 0., tint: cfg.tint,
@@ -413,10 +450,18 @@ impl State {
         self.back_to = self.empty_card();
         self.back_from = self.back_to.clone();
         self.back_t = Anim::still(1.);
-        self.card.lay((*self.back_to).clone());
+        self.lay((*self.back_to).clone());
         let text = self.field.text();
         self.field = Field::new(self.field_at(), 14. * self.card.k, &text, "Title, artist or a line");
         self.fit_hits();
+    }
+
+    fn lay(&mut self, img: Image) {
+        // What the loudness opens over, so it can cover it without standing out.
+        let b = self.card.bounds();
+        let (x, y) = (self.u(290.) + (img.w - b.w()) / 2, self.u(91.) + (img.h - b.h()) / 2);
+        self.tone = 0xFF00_0000 | img.px[(y * img.w + x) as usize];
+        self.card.lay(img);
     }
 
     /// The card with nothing on it but the colours of the cover.
@@ -434,7 +479,7 @@ impl State {
     }
     fn desk_flow(&self, t: &Take) -> Flow {
         let on = t.place(self.moment().0);
-        let mut f = Flow::new(self.r(20., 108., 360., 364.), self.card.k, t.texts(), on);
+        let mut f = Flow::new(self.r(20., 108., 360., 344.), self.card.k, t.texts(), on);
         f.set_by_word(true);
         f.set_kind(Kind::Tapped);
         f
@@ -461,14 +506,14 @@ impl State {
     }
     /// Where the lyrics go, or what is said about them.
     fn stage_at(&self) -> Rect {
-        self.r(20., 132., 360., 342.)
+        self.r(20., 132., 360., 322.)
     }
     fn flow_at(&self) -> Rect {
         // Leaves room for the buttons below.
-        self.r(20., 132., 360., if self.shown.now.words == Words::Untimed { 290. } else { 342. })
+        self.r(20., 132., 360., if self.shown.now.words == Words::Untimed { 270. } else { 322. })
     }
     fn sync_at(&self) -> Rect {
-        if self.offers() { self.r(20., 432., 174., 36.) } else { self.r(100., 432., 200., 36.) }
+        if self.offers() { self.r(20., 410., 174., 36.) } else { self.r(100., 410., 200., 36.) }
     }
     fn mode_at(&self) -> Rect {
         self.r(18., 62., 364., 34.)
@@ -477,25 +522,25 @@ impl State {
         self.r(84., 562., 232., 60.)
     }
     fn time_at(&self) -> Rect {
-        self.r(12., 480., 376., 24.)
-    }
-    /// The part of it that shows how far the song is, as left and width at 100%.
-    fn time_bar(&self) -> (f32, f32) {
-        let w = if self.shown.all.len() > 5 { 52. } else { 34. };
-        (26. + w, 348. - w * 2.)
+        self.r(12., 460., 376., 43.)
     }
     /// The player's buttons.
     fn keys_at(&self) -> Rect {
         self.r(12., 505., 376., 50.)
     }
-    fn loud_at(&self) -> (f32, f32) {
-        (318., 62.)
+    /// The speaker next to the song's name. It opens to the left.
+    fn mute_at(&self) -> Rect {
+        self.r(346., 74., 34., 34.)
+    }
+    /// The bar of a slider, as left and width at 100%.
+    fn slot(&self, id: Id) -> (f32, f32) {
+        if id == Id::Time { (22., 356.) } else { (237., 101.) }
     }
     fn help_at(&self) -> Rect {
         self.r(100., 318., 200., 36.)
     }
     fn anyway_at(&self) -> Rect {
-        if self.shown.now.words == Words::Untimed { self.r(206., 432., 174., 36.) } else { self.r(100., 362., 200., 36.) }
+        if self.shown.now.words == Words::Untimed { self.r(206., 410., 174., 36.) } else { self.r(100., 362., 200., 36.) }
     }
     /// Whether to offer showing this song without lyrics.
     fn offers(&self) -> bool {
@@ -591,16 +636,22 @@ impl State {
         if self.shown.quiet() {
             return;
         }
+        // Giving times is about the song that plays, so that page has no more than it needs.
+        let all = self.page == Page::Now;
+        if all && n.loud.is_some() {
+            if self.wide {
+                o.push((self.r(222., 74., 123., 34.), Id::Loud));
+            }
+            o.push((self.mute_at(), Id::Mute));
+        }
         if n.can.seek && n.song.secs > 0. {
-            let (x, w) = self.time_bar();
-            o.push((self.r(x, 481., w, 22.), Id::Time));
+            o.push((self.r(16., 462., 368., 23.), Id::Time));
         }
-        let keys = [(n.can.back, 123., 38., Id::Previous), (n.can.toggle, 179., 42., Id::Play), (n.can.next, 239., 38., Id::Next)];
-        o.extend(keys.into_iter().filter(|b| b.0).map(|(_, x, w, id)| (self.r(x, 530. - w / 2., w, w), id)));
-        if n.loud.is_some() {
-            let (x, w) = self.loud_at();
-            o.extend([(self.r(x - 36., 515., 30., 30.), Id::Mute), (self.r(x - 4., 519., w + 8., 22.), Id::Loud)]);
-        }
+        let keys = [
+            (all && n.can.shuffle.is_some(), 40., Id::Shuffle), (n.can.back, 120., Id::Previous), (n.can.toggle, 200., Id::Play),
+            (n.can.next, 280., Id::Next), (all && n.can.repeat.is_some(), 360., Id::Repeat),
+        ];
+        o.extend(keys.into_iter().filter(|b| b.0).map(|(_, x, id)| (self.r(x - 24., 506., 48., 48.), id)));
     }
 
     fn at(&self, p: (i32, i32)) -> Option<Id> {
@@ -641,15 +692,19 @@ impl State {
                 self.card.f.stale();
             }
         } else {
-            if (&old.at, &old.all, old.part) != (&self.shown.at, &self.shown.all, self.shown.part) {
+            if (&old.at, &old.left, old.part) != (&self.shown.at, &self.shown.left, self.shown.part) {
                 self.card.f.touch([self.time_at()]);
             }
             if (&old.how, &old.line, old.live) != (&self.shown.how, &self.shown.line, self.shown.live) {
                 self.card.f.touch([self.strip_at()]);
             }
             if (old.now.can, old.now.loud) != (self.shown.now.can, self.shown.now.loud) {
-                self.card.f.touch([self.time_at(), self.keys_at()]);
+                self.card.f.touch([self.song_at(), self.time_at(), self.keys_at()]);
             }
+        }
+        let can = self.shown.now.can;
+        for (i, on) in [(MIXED, can.shuffle == Some(true)), (ROUND, can.repeat.is_some_and(|r| r != Repeat::Off))] {
+            self.moves[i].anim.go(on as u8 as f32, now, if self.moves() { 0.22 } else { 0. });
         }
         self.beat.go(self.shown.now.clock.playing as u8 as f32, now, if self.moves() { 0.22 } else { 0. });
         // Another song needs its own times. Players may say nothing for a moment
@@ -845,6 +900,16 @@ impl State {
                 parts.extend(self.desk.as_ref().map(|_| self.tap_at()));
             }
         }
+        self.widen(now);
+        for i in 0..self.moves.len() {
+            let at = self.moves[i].anim.at(now);
+            if at != self.moves[i].drawn {
+                self.moves[i].drawn = at;
+                if self.sings() {
+                    parts.extend([self.keys_at(), self.song_at()]);
+                }
+            }
+        }
         let swapped = self.swap.at(now);
         if swapped != self.swapped {
             self.swapped = swapped;
@@ -861,9 +926,9 @@ impl State {
             self.back_at = now;
             if t == 1. {
                 self.back_from = self.back_to.clone();
-                self.card.lay((*self.back_to).clone());
+                self.lay((*self.back_to).clone());
             } else {
-                self.card.lay(ui::between(&self.back_from, &self.back_to, t));
+                self.lay(ui::between(&self.back_from, &self.back_to, t));
             }
         }
         if self.page == Page::Find {
@@ -891,10 +956,35 @@ impl State {
             self.fresh_slide();
         }
         let on = self.hover.and_then(|h| items.iter().find(|i| i.1 == h));
-        self.glow.aim(on.map(|(r, id)| (*r, matches!(id, Id::Back | Id::Find | Id::Settings | Id::Close | Id::Hit(_) | Id::Previous | Id::Next | Id::Mute))), 15. * self.card.k, self.motion);
+        self.glow.aim(on.map(|(r, id)| (*r, matches!(id, Id::Back | Id::Find | Id::Settings | Id::Close | Id::Hit(_) | Id::Previous | Id::Play | Id::Next))), 15. * self.card.k, self.motion);
         let rects: Vec<Rect> = items.iter().map(|i| i.0).collect();
-        parts.extend(self.glow.step(now, &rects));
+        let lit = self.glow.step(now, &rects);
+        // The times next to the bar light up with it.
+        if self.sings() && lit.iter().any(|r| r.touches(&self.time_at())) {
+            parts.push(self.time_at());
+        }
+        parts.extend(lit);
         self.card.f.touch(parts);
+    }
+
+    /// Opens the loudness while the mouse or the keyboard is on it, and closes it
+    /// a moment later, so a slip of the hand does not.
+    fn widen(&mut self, now: f64) {
+        let about = |id: Option<Id>| matches!(id, Some(Id::Mute | Id::Loud));
+        let here = self.page == Page::Now && !self.shown.quiet() && self.shown.now.loud.is_some();
+        let want = here && (about(self.hover) || about(self.focus) || about(self.held.map(|h| h.0)));
+        let was = self.wide;
+        if want {
+            (self.wide, self.idle) = (true, None);
+        } else if self.wide {
+            let since = *self.idle.get_or_insert(now);
+            if !here || now - since > 0.35 {
+                (self.wide, self.idle) = (false, None);
+            }
+        }
+        if self.wide != was {
+            self.moves[LOUD].anim.go(self.wide as u8 as f32, now, if self.motion { 0.34 } else { 0. });
+        }
     }
 
     /// Whether the page has the player's buttons.
@@ -911,7 +1001,7 @@ impl State {
         let now = ui::now();
         let on_now = self.page == Page::Now && (self.flow.moving() || self.old_flow.is_some() || self.swap.busy(now));
         on_now
-            || self.sings() && self.beat.busy(now)
+            || self.sings() && (self.beat.busy(now) || self.idle.is_some() || self.moves.iter().any(|m| m.anim.busy(now)))
             || self.desk.as_ref().is_some_and(|d| d.flow.moving() || d.mode.busy(now))
             || self.slide.is_some()
             || !Rc::ptr_eq(&self.back_from, &self.back_to)
@@ -1032,11 +1122,14 @@ impl State {
         };
         let bare = |s: &Shown| empty(s.now.words).is_some();
         sheet.part(self.r(0., 50., 400., 82.), songs);
+        if !self.shown.quiet() && self.shown.now.loud.is_some() {
+            sheet.part(self.song_at(), |c| self.loudness(c));
+        }
         if bare(&self.shown) || self.gone.as_ref().is_some_and(bare) {
             sheet.part(self.stage_at(), songs);
         }
         if self.shown.now.words == Words::Untimed {
-            let r = self.r(0., 424., 400., 50.);
+            let r = self.r(0., 402., 400., 52.);
             sheet.part(r, |c| {
                 self.wide_button(c, Id::Sync, "Sync with the song", self.sync_at(), true);
                 if self.offers() {
@@ -1141,86 +1234,131 @@ impl State {
         self.items().iter().find(|i| i.1 == id).map_or(0., |i| self.glow.level(i.0))
     }
 
-    /// A bar that is filled up to `part`. It opens up and shows a knob under the mouse.
-    fn slider(&self, c: &Canvas, (x, w): (f32, f32), y: f32, part: f32, hot: f32) {
+    /// A thick bar that is filled up to `part`. It swells under the mouse.
+    fn slider(&self, c: &Canvas, id: Id, y: f32, part: f32, hot: f32) {
         let k = self.card.k;
-        let (l, w, h) = (self.u(x) as f32, self.u(w) as f32, (4. + 2. * hot) * k);
+        let (x, w) = self.slot(id);
+        // It grows to the sides too, as if it came closer.
+        let (l, w, h) = ((x - 2. * hot) * k, (w + 4. * hot) * k, (6. + 4. * hot) * k);
         let top = y * k - h / 2.;
         // At rest it lies on whole pixels.
-        let top = top + (top.round() - top) * (1. - hot);
+        let (l, top) = (l + (l.round() - l) * (1. - hot), top + (top.round() - top) * (1. - hot));
+        c.round_at((l, top, w, h), h / 2., ui::mix(0x2EFF_FFFF, 0x3DFF_FFFF, hot));
         let full = w * part.clamp(0., 1.);
-        c.round_at((l, top, w, h), h / 2., ui::mix(0x24FF_FFFF, 0x33FF_FFFF, hot));
-        if full > 0.5 {
-            c.round_at((l, top, full.max(h.min(w)), h), h / 2., WHITE);
-        }
-        if hot > 0. {
-            let (x, y) = (l + full, top + h / 2.);
-            c.dot(x, y + 0.8 * k, 6.5 * k * hot, 0x4D00_0000);
-            c.dot(x, y, 6. * k * hot, 0xFFFF_FFFF);
+        if full > 0.2 {
+            c.within((l, top, w, h), h / 2., || c.round_at((l, top, full, h), 0., ui::mix(0xD9FF_FFFF, 0xFFFF_FFFF, hot)));
         }
     }
 
     fn time(&self, c: &Canvas) {
-        let (s, k, (x, w)) = (&self.shown, self.card.k, self.time_bar());
+        let (s, k) = (&self.shown, self.card.k);
+        let all = s.now.song.secs * 1000.;
         let held = self.held.filter(|h| h.0 == Id::Time).map(|h| h.1);
         let hot = self.lit(Id::Time);
         let color = ui::mix(SOFT, 0xFFFF_FFFF, hot);
-        let at = held.map(|p| clock_text(p as f64 * s.now.song.secs * 1000.));
-        c.label(at.as_ref().unwrap_or(&s.at), self.r(20., 483., x - 26., 18.), 11.5 * k, false, color, Align::Left);
-        if !s.all.is_empty() {
-            c.label(&s.all, self.r(x + w + 6., 483., x - 26., 18.), 11.5 * k, false, SOFT, Align::Right);
-            self.slider(c, (x, w), 492., held.unwrap_or(s.part), hot);
+        // The times make room when the bar swells.
+        let y = 484. + 1.5 * hot;
+        let (at, left) = match held {
+            Some(p) => (clock_text(p as f64 * all), left_text(p as f64 * all, all)),
+            None => (s.at.clone(), s.left.clone()),
+        };
+        c.label(&at, self.r(22., y, 100., 17.), 12. * k, false, color, Align::Left);
+        if !left.is_empty() {
+            c.label(&left, self.r(278., y, 100., 17.), 12. * k, false, color, Align::Right);
+            self.slider(c, Id::Time, 473.5, held.unwrap_or(s.part), hot);
         }
         for (r, id) in self.items().into_iter().filter(|i| i.1 == Id::Time) {
             self.ring(c, id, r, 8.);
         }
     }
 
+    /// How large a button is drawn while it is pressed.
+    fn size(&self, id: Id) -> f32 {
+        if self.pushed == Some(id) { 1. - 0.14 * self.moves[PUSH].drawn } else { 1. }
+    }
+
     fn keys(&self, c: &Canvas) {
         let k = self.card.k;
-        self.glow.draw(c, self.keys_at(), 10. * k);
+        self.glow.draw(c, self.keys_at(), 24. * k);
         for (r, id) in self.items() {
             let hot = self.glow.level(r);
             let (mx, my) = ((r.l + r.r) as f32 / 2., (r.t + r.b) as f32 / 2.);
-            let press = if self.down == Some(id) { 0.92 } else { 1. };
-            let icon = |i: Icon, size: f32, color: u32| {
-                let n = size * k * press;
-                c.icon(i, mx - n / 2., my - n / 2., n, color);
-            };
+            let size = self.size(id) * k;
+            let icon = |i: Icon, n: f32, color: u32| c.icon(i, mx - n * size / 2., my - n * size / 2., n * size, color);
+            let main = ui::mix(0xF2FF_FFFF, 0xFFFF_FFFF, hot);
             match id {
                 Id::Play => {
-                    let radius = r.w() as f32 / 2. * press;
-                    c.dot(mx, my + 1.5 * k, radius, 0x4000_0000);
-                    c.dot(mx, my, radius, ui::mix(0xFFE9_E9ED, 0xFFFF_FFFF, hot));
                     // One shrinks away while the other grows in its place.
                     let t = self.beat_drawn;
                     for (i, a) in [(Icon::Play, 1. - t), (Icon::Pause, t)] {
                         let a = ((a - 0.3) / 0.7).max(0.);
                         if a > 0. {
-                            icon(i, 21. * (0.6 + 0.4 * a), ui::fade(ui::INK, a));
+                            icon(i, 35. * (0.6 + 0.4 * a), ui::fade(main, a));
                         }
                     }
-                    self.ring(c, id, r, 21.);
                 }
                 Id::Previous | Id::Next => {
-                    icon(if id == Id::Next { Icon::Next } else { Icon::Previous }, 21., ui::mix(0xE0FF_FFFF, 0xFFFF_FFFF, hot));
-                    self.ring(c, id, r, 10.);
+                    let forward = id == Id::Next;
+                    let n = 31. * size;
+                    c.skip(forward, mx - n / 2., my - n / 2., n, self.moves[if forward { NEXT } else { BACK }].drawn, main);
                 }
-                Id::Mute => {
-                    let i = match self.loud() {
-                        v if v < 0.005 => Icon::Quiet,
-                        v if v < 0.5 => Icon::Low,
-                        _ => Icon::Loud,
+                Id::Shuffle | Id::Repeat => {
+                    let on = self.moves[if id == Id::Shuffle { MIXED } else { ROUND }].drawn;
+                    let light = 0.17 * on + 0.08 * hot;
+                    if light > 0. {
+                        c.dot(mx, my, 17. * size, ui::fade(0xFFFF_FFFF, light));
+                    }
+                    let i = match (id, self.shown.now.can.repeat) {
+                        (Id::Shuffle, _) => Icon::Shuffle,
+                        (_, Some(Repeat::One)) => Icon::Once,
+                        _ => Icon::Repeat,
                     };
-                    icon(i, 19., ui::mix(SOFT, 0xFFFF_FFFF, hot));
-                    self.ring(c, id, r, 9.);
+                    icon(i, 21., ui::mix(ui::mix(0x99FF_FFFF, 0xE6FF_FFFF, hot), 0xFFFF_FFFF, on));
                 }
-                Id::Loud => {
-                    self.slider(c, self.loud_at(), 530., self.loud(), self.lit(id));
-                    self.ring(c, id, r, 8.);
-                }
-                _ => {}
+                _ => continue,
             }
+            self.ring(c, id, r.grow(-self.u(3.)), 21.);
+        }
+    }
+
+    /// A round button with a speaker, which opens into a slider.
+    fn loudness(&self, c: &Canvas) {
+        let k = self.card.k;
+        let (t, m) = (self.moves[LOUD].drawn, self.mute_at());
+        let hot = self.glow.level(m).max(t);
+        let l = m.l as f32 + (222. * k - m.l as f32) * t;
+        let area = (l, m.t as f32, m.r as f32 - l, m.h() as f32);
+        // Solid, as it opens over the end of a long name, which fades out before it gets there.
+        for i in (1..=12).filter(|_| t > 0.) {
+            let g = i as f32 * 2. * k;
+            c.round_at((area.0 - g, area.1, area.2 + g, area.3), area.3 / 2., ui::fade(self.tone, 0.2 * t));
+        }
+        c.round_at(area, area.3 / 2., ui::mix(self.tone, 0xFFFF_FFFF, 0.09 + 0.07 * hot));
+        let shown = ((t - 0.35) / 0.65).max(0.);
+        if shown > 0. {
+            // It is uncovered from the speaker outwards.
+            c.within(area, area.3 / 2., || {
+                let v = self.loud();
+                let (x, w) = self.slot(Id::Loud);
+                let h = (6. + 3. * self.lit(Id::Loud)) * k;
+                let bar = (x * k, 91. * k - h / 2., w * k, h);
+                c.round_at(bar, h / 2., ui::fade(0x33FF_FFFF, shown));
+                if v > 0.002 {
+                    c.within(bar, h / 2., || c.round_at((bar.0, bar.1, bar.2 * v, h), 0., ui::fade(0xFFFF_FFFF, shown)));
+                }
+            });
+        }
+        let i = match self.loud() {
+            v if v < 0.005 => Icon::Quiet,
+            v if v < 0.5 => Icon::Low,
+            _ => Icon::Loud,
+        };
+        let n = 18. * k * self.size(Id::Mute);
+        let (mx, my) = ((m.l + m.r) as f32 / 2., (m.t + m.b) as f32 / 2.);
+        c.icon(i, mx - n / 2., my - n / 2., n, ui::mix(0xCCFF_FFFF, 0xFFFF_FFFF, hot));
+        self.ring(c, Id::Mute, m.grow(-self.u(1.)), 16.);
+        if self.focus == Some(Id::Loud) {
+            self.ring(c, Id::Loud, self.r(226., 77., 118., 28.), 12.);
         }
     }
 
@@ -1230,7 +1368,7 @@ impl State {
 
     /// Where the mouse has a slider now, from 0 to 1.
     fn slid(&self, id: Id, x: i32) -> f32 {
-        let (l, w) = if id == Id::Time { self.time_bar() } else { self.loud_at() };
+        let (l, w) = self.slot(id);
         ((x as f32 / self.card.k - l) / w).clamp(0., 1.)
     }
 
@@ -1238,7 +1376,7 @@ impl State {
     fn hold(&mut self, id: Id, x: i32) -> After {
         let v = self.slid(id, x);
         self.held = Some((id, v));
-        self.card.f.touch([self.time_at(), self.keys_at()]);
+        self.card.f.touch([self.time_at(), self.song_at()]);
         // The song only jumps once it is let go, but loudness should be heard.
         if id == Id::Loud { after(move || app::set_loud(v)) } else { None }
     }
@@ -1282,8 +1420,9 @@ impl State {
                 c.round(at, 12. * k, 0, ui::fade(0x24FF_FFFF, a));
             }
             let named = !s.now.song.artist.is_empty();
-            c.label(&s.now.song.title, self.r(92., if named { 69. } else { 79. }, 288., 24.), 17. * k, true, ui::fade(WHITE, a), Align::Left);
-            c.label(&s.now.song.artist, self.r(92., 92., 288., 19.), 13. * k, false, ui::fade(SOFT, a), Align::Left);
+            let room = if s.now.loud.is_some() { 244. } else { 288. };
+            c.label(&s.now.song.title, self.r(92., if named { 69. } else { 79. }, room, 24.), 17. * k, true, ui::fade(WHITE, a), Align::Left);
+            c.label(&s.now.song.artist, self.r(92., 92., room, 19.), 13. * k, false, ui::fade(SOFT, a), Align::Left);
         }
         if let Some((title, about, button)) = empty(s.now.words) {
             // Quiet has the whole window to itself, so it sits a little higher.
@@ -1501,8 +1640,15 @@ fn press(s: &mut State, h: HWND, id: Id) -> After {
         Id::Tap => return s.tap(h),
         Id::Done => s.go(Page::Now, h),
         Id::Play => return after(app::play_or_pause),
-        Id::Previous => return after(|| app::skip(false)),
-        Id::Next => return after(|| app::skip(true)),
+        Id::Previous | Id::Next => {
+            let forward = id == Id::Next;
+            if s.moves() {
+                s.moves[if forward { NEXT } else { BACK }].anim = Anim::play(0., 1., ui::now(), 0.45);
+            }
+            return after(move || app::skip(forward));
+        }
+        Id::Shuffle => return after(app::shuffle),
+        Id::Repeat => return after(app::repeat),
         Id::Mute => {
             let v = s.loud();
             let to = if v > 0.005 { 0. } else { s.before };
@@ -1859,6 +2005,10 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let p = s.card.f.local(l);
             s.down = s.at(p);
+            if let Some(Id::Shuffle | Id::Previous | Id::Play | Id::Next | Id::Repeat | Id::Mute) = s.down {
+                s.pushed = s.down;
+                s.moves[PUSH].anim.go(1., ui::now(), if s.motion { 0.1 } else { 0. });
+            }
             s.focus = s.focus.filter(|f| *f == Id::Field && s.down != Some(Id::Close) && s.page == Page::Find);
             match s.down {
                 Some(Id::Field) => {
@@ -1888,6 +2038,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                 s.scroll.near(on == Some(Id::Bar));
             }
             let down = s.down.take();
+            s.moves[PUSH].anim.go(0., ui::now(), if s.motion { 0.35 } else { 0. });
             if let Some((id, v)) = s.held.take() {
                 ReleaseCapture();
                 s.hover = on;
@@ -1904,6 +2055,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
         WM_CAPTURECHANGED => {
             s.scroll.let_go();
             (s.down, s.held) = (None, None);
+            s.moves[PUSH].anim.go(0., ui::now(), 0.);
         }
         WM_CHAR if s.focus == Some(Id::Field) => {
             if s.field.char(w as u16) == Did::Nothing {
@@ -1937,11 +2089,12 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                         return 0;
                     }
                 }
+                VK_UP | VK_DOWN if matches!(s.focus, Some(Id::Loud | Id::Mute)) => then = s.nudge(Id::Loud, vk == VK_UP),
                 VK_UP | VK_DOWN if s.page == Page::Now => {
                     s.flow.look(if vk == VK_UP { -48. } else { 48. } * s.card.k, ui::now());
                 }
                 VK_LEFT | VK_RIGHT if s.sings() && s.focus != Some(Id::Mode) => {
-                    then = s.nudge(s.focus.filter(|f| *f == Id::Loud).unwrap_or(Id::Time), vk == VK_RIGHT);
+                    then = s.nudge(s.focus.filter(|f| matches!(f, Id::Loud | Id::Mute)).unwrap_or(Id::Time), vk == VK_RIGHT);
                 }
                 VK_LEFT | VK_RIGHT if matches!(s.focus, Some(Id::Way | Id::Mode)) && !again => then = s.focus.and_then(|f| press(s, h, f)),
                 // Holding any of these down counts once.
@@ -2039,7 +2192,7 @@ mod tests {
         Now {
             song: Song { title: title.into(), artist: artist.into(), secs: 208., ..Default::default() },
             turn: 1 + persian as u32, cover: Some(cover(!persian)), web_cover: None, clock, piece: None,
-            can: media::Can { toggle: true, next: true, back: true, seek: true }, loud: Some(0.6), words: Words::Here,
+            can: media::Can { toggle: true, next: true, back: true, seek: true, shuffle: Some(false), repeat: Some(Repeat::Off) }, loud: Some(0.6), words: Words::Here,
             on: lrc::at(&lines, 30_000.), lines: Rc::new(lines), discord: None,
         }
     }
@@ -2156,6 +2309,22 @@ mod tests {
             save(&mut s, &format!("sync-{k}"));
             s.shown.now.clock.playing = false;
         }
+        let mut n = song(false);
+        (n.can.shuffle, n.can.repeat) = (Some(true), Some(Repeat::One));
+        n.song.title = "Paper Lanterns Over the Long and Quiet Harbour".into();
+        let mut s = window(&n, 1.5);
+        s.beat = Anim::still(1.);
+        s.hover = Some(Id::Loud);
+        save(&mut s, "loud-open");
+        s.hover = Some(Id::Time);
+        save(&mut s, "time-hover");
+        assert!(!s.wide, "the loudness closes again");
+        s.hover = Some(Id::Shuffle);
+        s.shown.now.can.repeat = Some(Repeat::All);
+        save(&mut s, "keys-hover");
+        (s.shown.now.can.shuffle, s.shown.now.can.repeat, s.shown.now.loud) = (None, None, None);
+        s.card.f.stale();
+        save(&mut s, "keys-few");
         let mut s = window(&song(true), 1.);
         save(&mut s, "now-fa");
         s.motion = false;
@@ -2189,6 +2358,16 @@ mod tests {
             settle(s);
             float::same_as_whole(s);
         };
+        check(&mut s);
+        for id in [Id::Mute, Id::Time, Id::Next, Id::Repeat] {
+            s.hover = Some(id);
+            check(&mut s);
+        }
+        press(&mut s, null_mut(), Id::Next);
+        check(&mut s);
+        let mut other = s.shown.now.clone();
+        (other.can.shuffle, other.can.repeat, other.loud) = (Some(true), Some(Repeat::One), Some(0.2));
+        s.take(shown(&other), config::Config::default());
         check(&mut s);
         s.hover = Some(Id::OnOff);
         let next = Now { on: Some(4), ..s.shown.now.clone() };
@@ -2269,5 +2448,7 @@ mod tests {
     #[test]
     fn times_read_well() {
         assert_eq!([0., 9_900., 61_000., 3_725_000.].map(clock_text), ["0:00", "0:09", "1:01", "1:02:05"]);
+        // Both change at the same moment, and add up to the whole.
+        assert_eq!([(0., 208_400.), (61_900., 208_400.), (209_000., 208_400.), (5., 0.)].map(|(at, all)| left_text(at, all)), ["-3:28", "-2:27", "-0:00", ""]);
     }
 }

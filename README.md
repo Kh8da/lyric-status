@@ -66,10 +66,12 @@ If the app picked the wrong version, press the magnifying glass. You can search 
 **Player**
 
 - Works with any player that shows up in Windows' own media controls, including Spotify, Apple Music and music in your browser
-- Play, pause, next, previous, move along the timeline, change the volume or mute
+- Play, pause, next, previous, shuffle and repeat, right on the player itself
+- Drag the timeline to move along the song
+- Rest the mouse on the speaker to open the volume, click it to mute, or turn the wheel over it
 - Right-click a line and choose **Play from here** to jump to it
 
-Not every player allows all of that. Apple Music, for one, doesn't let other programs move the timeline.
+Not every player allows all of that, and the app only shows the buttons that work. Apple Music for Windows, for one, doesn't let other programs move the timeline, shuffle or repeat.
 
 **The app**
 

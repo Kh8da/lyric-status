@@ -426,6 +426,21 @@ pub fn seek(to: f64) {
     ahead(Order::Seek(to), |n| n.clock.jump(to, ms()));
 }
 
+pub fn shuffle() {
+    let Some(on) = now().can.shuffle.map(|on| !on) else { return };
+    NOW.with(|n| n.borrow_mut().can.shuffle = Some(on));
+    media::order(Order::Shuffle(on));
+    view::refresh();
+}
+
+/// Off, then the whole list, then this song only.
+pub fn repeat() {
+    let Some(to) = now().can.repeat.map(|r| r.next()) else { return };
+    NOW.with(|n| n.borrow_mut().can.repeat = Some(to));
+    media::order(Order::Repeat(to));
+    view::refresh();
+}
+
 /// From 0 to 1.
 pub fn set_loud(to: f32) {
     let to = to.clamp(0., 1.);

@@ -13,6 +13,7 @@ use windows::{
         GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
     },
+    Media::MediaPlaybackAutoRepeatMode as Mode,
     Storage::Streams::{DataReader, IRandomAccessStreamReference},
     Win32::{
         Graphics::Imaging::*,
@@ -44,6 +45,27 @@ pub struct Can {
     pub next: bool,
     pub back: bool,
     pub seek: bool,
+    /// Whether it shuffles. None when others cannot change that.
+    pub shuffle: Option<bool>,
+    pub repeat: Option<Repeat>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Repeat {
+    Off,
+    All,
+    One,
+}
+
+impl Repeat {
+    /// What pressing the button leads to.
+    pub fn next(self) -> Self {
+        match self {
+            Repeat::Off => Repeat::All,
+            Repeat::All => Repeat::One,
+            Repeat::One => Repeat::Off,
+        }
+    }
 }
 
 /// Something the player should do.
@@ -54,6 +76,8 @@ pub enum Order {
     Back,
     /// Go to this many milliseconds into the song.
     Seek(f64),
+    Shuffle(bool),
+    Repeat(Repeat),
     /// From 0 to 1.
     Loud(f32),
     /// See how loud it is now.
@@ -114,11 +138,19 @@ impl Watched {
         Ok(Self(s, tokens))
     }
     fn can(&self) -> Can {
-        let Ok(c) = self.0.GetPlaybackInfo().and_then(|p| p.Controls()) else { return Can::default() };
+        let Ok(p) = self.0.GetPlaybackInfo() else { return Can::default() };
+        let Ok(c) = p.Controls() else { return Can::default() };
         let on = |r: Result<bool>| r.unwrap_or(false);
         Can {
             toggle: on(c.IsPlayPauseToggleEnabled()) || on(c.IsPauseEnabled()) || on(c.IsPlayEnabled()),
             next: on(c.IsNextEnabled()), back: on(c.IsPreviousEnabled()), seek: on(c.IsPlaybackPositionEnabled()),
+            // Some offer these without saying how they stand, which means off.
+            shuffle: on(c.IsShuffleEnabled()).then(|| on(p.IsShuffleActive().and_then(|v| v.Value()))),
+            repeat: on(c.IsRepeatEnabled()).then(|| match p.AutoRepeatMode().and_then(|v| v.Value()) {
+                Ok(Mode::Track) => Repeat::One,
+                Ok(Mode::List) => Repeat::All,
+                _ => Repeat::Off,
+            }),
         }
     }
     /// False when the player would not do it.
@@ -136,6 +168,15 @@ impl Watched {
             Order::Seek(ms) => {
                 let start = s.GetTimelineProperties().and_then(|t| t.StartTime()).map_or(0, |t| t.Duration);
                 s.TryChangePlaybackPositionAsync(start + (ms * TICKS) as i64)
+            }
+            Order::Shuffle(on) => return s.TryChangeShuffleActiveAsync(on).and_then(|r| r.join()).unwrap_or(false),
+            Order::Repeat(r) => {
+                let mode = match r {
+                    Repeat::Off => Mode::None,
+                    Repeat::All => Mode::List,
+                    Repeat::One => Mode::Track,
+                };
+                return s.TryChangeAutoRepeatModeAsync(mode).and_then(|r| r.join()).unwrap_or(false);
             }
             Order::Loud(_) | Order::Listen => return true,
         };
@@ -194,7 +235,21 @@ fn follow(tell: &impl Fn(News)) -> Result<()> {
                     sound = Sound::of(&w.0.SourceAppUserModelId().unwrap_or_default().to_string());
                     tell(News::Loud(sound.level()));
                 }
-                // The window already shows it as done, so it has to hear when it is not.
+                (Poke::Do(o @ (Order::Shuffle(_) | Order::Repeat(_))), Some(w)) => {
+                    // The window already shows it as done. Not every player does what
+                    // it agrees to, so a moment later it is asked how things stand.
+                    match *o {
+                        Order::Shuffle(v) => can.shuffle = Some(v),
+                        Order::Repeat(v) => can.repeat = Some(v),
+                        _ => {}
+                    }
+                    let (done, to) = (w.obey(*o), to.clone());
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(if done { 1500 } else { 0 }));
+                        let _ = to.send(Poke::Time);
+                    });
+                }
+                // The same, but these are known at once.
                 (Poke::Do(o), Some(w)) if !w.obey(*o) => tell(News::Time(report(w, w.status()).0)),
                 _ => {}
             }
@@ -353,6 +408,40 @@ mod tests {
         assert_eq!(n("Nora Vale — Harbour Lights", ""), ("Nora Vale".into(), "Harbour Lights".into()));
         assert_eq!(n("Nora Vale — Harbour Lights", "Harbour"), ("Nora Vale".into(), "Harbour".into()));
         assert_eq!(n("Nora-Vale", ""), ("Nora-Vale".into(), "".into()));
+    }
+
+    #[test]
+    fn repeat_goes_round() {
+        use Repeat::*;
+        assert_eq!([Off, All, One].map(Repeat::next), [All, One, Off]);
+    }
+
+    /// Presses shuffle and repeat on whatever plays, then puts them back.
+    /// `cargo test presses -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn presses_shuffle_and_repeat() {
+        let seen = std::sync::Arc::new(Mutex::new(Can::default()));
+        let put = seen.clone();
+        listen(move |n| if let News::Can(c) = n {
+            println!("shuffle {:?}, repeat {:?}", c.shuffle, c.repeat);
+            *put.lock().unwrap() = c;
+        });
+        let wait = |s: f32| std::thread::sleep(Duration::from_secs_f32(s));
+        wait(2.);
+        let was = *seen.lock().unwrap();
+        println!("before: {was:?}");
+        let Can { shuffle: Some(shuffle), repeat: Some(mut repeat), .. } = was else { return println!("it does not offer both") };
+        order(Order::Shuffle(!shuffle));
+        wait(2.5);
+        order(Order::Shuffle(shuffle));
+        wait(2.5);
+        for _ in 0..3 {
+            repeat = repeat.next();
+            order(Order::Repeat(repeat));
+            wait(2.5);
+        }
+        println!("after: {:?}", seen.lock().unwrap());
     }
 
     /// Prints what the players on this PC say for a while.
