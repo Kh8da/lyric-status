@@ -19,7 +19,7 @@ use crate::{
     pixels::Image,
     setup,
     sync::Take,
-    ui::{self, Anim, Glow, Sheet, HAIR, SOFT, WHITE},
+    ui::{self, Anim, Glow, Sheet, Swell, HAIR, SOFT, WHITE},
     win,
 };
 use std::{cell::Cell, ptr::null_mut, rc::Rc};
@@ -172,6 +172,8 @@ struct State {
     motion: bool,
     /// The time or the loudness, while the mouse has hold of it.
     held: Option<(Id, f32)>,
+    /// How far the time and the loudness have swollen.
+    swell: [Swell; 2],
     moves: [Move; 6],
     /// The button that `PUSH` is about.
     pushed: Option<Id>,
@@ -414,7 +416,7 @@ impl State {
         let mut s = Self {
             card, page: Page::Now, slide: None, enter: Anim::still(1.), t: 1., back: false, was: Page::Now,
             hover: None, mouse: None, stir: 0., from: (0, 0), glow: Glow::default(), down: None, focus: None, motion: ui::motion(),
-            held: None, pushed: None, wide: false, idle: None,
+            held: None, swell: Default::default(), pushed: None, wide: false, idle: None,
             moves: [false, false, false, shown.now.can.shuffle == Some(true), shown.now.can.repeat.is_some_and(|r| r != Repeat::Off), false].map(|on| {
                 Move { anim: Anim::still(on as u8 as f32), drawn: on as u8 as f32 }
             }),
@@ -978,12 +980,19 @@ impl State {
         self.glow.aim(on.map(|(r, id)| (*r, matches!(id, Id::Back | Id::Find | Id::Settings | Id::Close | Id::Hit(_) | Id::Previous | Id::Play | Id::Next))), 15. * self.card.k, self.motion);
         let rects: Vec<Rect> = items.iter().map(|i| i.0).collect();
         let lit = self.glow.step(now, &rects);
-        // The times next to the bar light up with it.
-        if self.sings() && lit.iter().any(|r| r.touches(&self.time_at())) {
-            parts.push(self.time_at());
+        for (i, r) in [self.time_at(), self.song_at()].into_iter().enumerate() {
+            if self.swell[i].step(self.swells(i), now, self.motion) && self.sings() {
+                parts.push(r);
+            }
         }
         parts.extend(lit);
         self.card.f.touch(parts);
+    }
+
+    /// Whether the time, 0, or the loudness, 1, is under the mouse or held.
+    fn swells(&self, i: usize) -> bool {
+        let id = [Id::Time, Id::Loud][i];
+        self.hover == Some(id) || self.held.is_some_and(|h| h.0 == id)
     }
 
     /// Opens the loudness while the mouse or the keyboard is on it, and closes it
@@ -1025,6 +1034,7 @@ impl State {
             || self.slide.is_some()
             || !Rc::ptr_eq(&self.back_from, &self.back_to)
             || self.glow.moving()
+            || (0..2).any(|i| !self.swell[i].rests(self.swells(i)))
             || self.way.busy(now)
             || self.switches.iter().any(|s| s.anim.busy(now))
             || self.page == Page::Find && self.scroll.busy()
@@ -1247,8 +1257,8 @@ impl State {
 
     /// How much the mouse is on something, or has hold of it.
     fn lit(&self, id: Id) -> f32 {
-        if self.held.is_some_and(|h| h.0 == id) {
-            return 1.;
+        if let Some(i) = [Id::Time, Id::Loud].iter().position(|s| *s == id) {
+            return self.swell[i].at();
         }
         self.items().iter().find(|i| i.1 == id).map_or(0., |i| self.glow.level(i.0))
     }
@@ -1257,10 +1267,7 @@ impl State {
     fn slider(&self, c: &Canvas, (x, w): (f32, f32), y: f32, part: f32, hot: f32, solid: f32) {
         let k = self.card.k;
         // It grows to the sides too, as if it came closer.
-        let (l, w, h) = ((x - 2. * hot) * k, (w + 4. * hot) * k, (6. + 4. * hot) * k);
-        let top = y * k - h / 2.;
-        // At rest it lies on whole pixels.
-        let (l, top) = (l + (l.round() - l) * (1. - hot), top + (top.round() - top) * (1. - hot));
+        let (l, top, w, h) = ui::bar((x, w), y, hot, k);
         c.round_at((l, top, w, h), h / 2., ui::fade(ui::mix(0x2EFF_FFFF, 0x3DFF_FFFF, hot), solid));
         let full = w * part.clamp(0., 1.);
         if full > 0.2 {
@@ -1274,15 +1281,13 @@ impl State {
         let held = self.held.filter(|h| h.0 == Id::Time).map(|h| h.1);
         let hot = self.lit(Id::Time);
         let color = ui::mix(SOFT, 0xFFFF_FFFF, hot);
-        // The times make room when the bar swells.
-        let y = 484. + 1.5 * hot;
         let (at, left) = match held {
             Some(p) => (clock_text(p as f64 * all), left_text(p as f64 * all, all)),
             None => (s.at.clone(), s.left.clone()),
         };
-        c.label(&at, self.r(22., y, 100., 17.), 12. * k, false, color, Align::Left);
+        c.label(&at, self.r(22., 484., 100., 17.), 12. * k, false, color, Align::Left);
         if !left.is_empty() {
-            c.label(&left, self.r(278., y, 100., 17.), 12. * k, false, color, Align::Right);
+            c.label(&left, self.r(278., 484., 100., 17.), 12. * k, false, color, Align::Right);
             self.slider(c, self.slot(Id::Time), 473.5, held.unwrap_or(s.part), hot, 1.);
         }
         for (r, id) in self.items().into_iter().filter(|i| i.1 == Id::Time) {
@@ -2456,8 +2461,8 @@ mod tests {
             float::same_as_whole(s);
         };
         check(&mut s);
-        for id in [Id::Mute, Id::Time, Id::Next, Id::Repeat] {
-            s.hover = Some(id);
+        for id in [Some(Id::Mute), Some(Id::Time), None, Some(Id::Time), Some(Id::Loud), None, Some(Id::Next), Some(Id::Repeat)] {
+            s.hover = id;
             check(&mut s);
         }
         on_line(&mut s, 5);

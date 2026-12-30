@@ -108,6 +108,48 @@ impl Spring {
     }
 }
 
+/// How far a slider has swollen under the mouse, from 0 to 1. It goes both ways without
+/// a jolt, and can turn around at any moment.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Swell {
+    s: Spring,
+    clock: f64,
+}
+
+impl Swell {
+    pub fn at(&self) -> f32 {
+        self.s.x.clamp(0., 1.)
+    }
+    /// Moves it along. True when it looks different now.
+    pub fn step(&mut self, on: bool, now: f64, motion: bool) -> bool {
+        let (to, was) = (on as u8 as f32, self.at());
+        if self.rests(on) {
+            return false;
+        }
+        // After a rest the first step is a short one.
+        let dt = if self.clock > 0. { (now - self.clock).clamp(0., 0.034) as f32 } else { 0.004 };
+        self.clock = now;
+        // It comes at once and takes a little more time to go.
+        self.s.step(to, dt, if on { 0.24 } else { 0.36 }, 1.);
+        if !motion || (self.s.x - to).abs() < 0.002 && self.s.v.abs() < 0.05 {
+            (self.s, self.clock) = (Spring { x: to, v: 0. }, 0.);
+        }
+        self.at() != was
+    }
+    pub fn rests(&self, on: bool) -> bool {
+        self.s.x == on as u8 as f32 && self.s.v == 0.
+    }
+}
+
+/// Where a slider's bar is drawn: left, top, width and height. Its middle stays where
+/// it is while it swells, and at rest its long edges lie on whole pixels.
+pub fn bar((x, w): (f32, f32), y: f32, hot: f32, k: f32) -> (f32, f32, f32, f32) {
+    let rest = (6. * k).round();
+    let mid = (y * k - rest / 2.).round() + rest / 2.;
+    let h = rest + 4. * hot * k;
+    ((x - 2. * hot) * k, mid - h / 2., (w + 4. * hot) * k, h)
+}
+
 // ---- glass ----
 
 /// What `r` looks like through dark frosted glass laid over a `w` by `h` picture.
@@ -453,6 +495,41 @@ pub fn tabs(c: &Canvas, at: [Rect; 2], names: [&str; 2], (t, pull): (f32, f32), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Follows a bar at `hz` as the mouse comes, goes and turns around half way.
+    #[test]
+    fn a_bar_swells_and_shrinks_without_a_jolt() {
+        for (hz, k) in [(60., 1.), (60., 1.25), (144., 1.5), (280., 1.75)] {
+            let (mut s, mut now) = (Swell::default(), 100.);
+            let mut run = |on: bool, frames: usize| -> Vec<f32> {
+                (0..frames).map(|_| {
+                    now += 1. / hz;
+                    s.step(on, now, true);
+                    s.at()
+                }).collect()
+            };
+            let all = hz as usize;
+            let (up, down) = (run(true, all), run(false, all));
+            assert!(up[all - 1] == 1. && down[all - 1] == 0., "it comes to rest");
+            assert!(up.windows(2).all(|w| w[1] >= w[0]) && down.windows(2).all(|w| w[1] <= w[0]), "never back and forth");
+            // The height, in pixels, from one frame to the next.
+            let steps: Vec<f32> = std::iter::once(1.).chain(down.iter().copied()).collect::<Vec<_>>().windows(2).map(|w| (w[0] - w[1]) * 4. * k).collect();
+            let most = steps.iter().fold(0f32, |a, b| a.max(*b));
+            println!("{hz} Hz, {k}x: leaves with {:.2}, at most {most:.2}, the old way {:.2}", steps[0], 4. * k * (1. - (-1. / hz as f32 / 0.07).exp()));
+            assert!(steps[0] < most * 0.5, "it sets off gently");
+            assert!(most < 0.62 * k * 60. / hz as f32 * 1.1, "{most}");
+            // Turning around goes on from where it is.
+            let half = run(true, all / 12);
+            let back = run(false, 3);
+            assert!((half[half.len() - 1] - back[0]).abs() < 0.2, "{half:?} {back:?}");
+            run(false, all);
+            // The middle never moves, and at rest the edges are sharp.
+            let middle = |hot: f32| { let b = bar((22., 356.), 473.5, hot, k); b.1 + b.3 / 2. };
+            assert!((0..=20).all(|i| (middle(i as f32 / 20.) - middle(0.)).abs() < 1e-3));
+            let b = bar((22., 356.), 473.5, 0., k);
+            assert_eq!((b.1.fract(), b.3.fract()), (0., 0.));
+        }
+    }
 
     #[test]
     fn motion_can_be_redirected_without_a_jump() {
