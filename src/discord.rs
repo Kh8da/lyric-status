@@ -121,7 +121,7 @@ pub fn start(tell: impl Fn(State) + Send + 'static) {
     std::thread::spawn(move || {
         let born = Instant::now();
         let now = || born.elapsed().as_secs_f64();
-        let mut w = Worker { link: Link::None, shown: None, sent: vec![], hold: 0., state: State::Idle };
+        let mut w = Worker { link: Link::None, shown: None, sent: vec![], hold: 0., state: State::Idle, fine: State::Idle };
         let (mut turn, mut way) = (0, Way::Off);
         loop {
             let mut d = DESK.lock().unwrap();
@@ -202,6 +202,8 @@ enum Trouble {
     /// The other side is gone. Try again later.
     Gone,
     Wait(f64),
+    /// Only this line was turned down.
+    Skip(u32),
     /// No use trying again.
     Final(State),
 }
@@ -214,6 +216,8 @@ struct Worker {
     /// Nothing goes out before this.
     hold: f64,
     state: State,
+    /// What the state was once connected.
+    fine: State,
 }
 
 impl Worker {
@@ -243,6 +247,7 @@ impl Worker {
                 // The wait was only for the next try.
                 (self.link, self.hold) = (link, 0.);
                 self.state = State::On(name);
+                self.fine = self.state.clone();
                 // Left over from a crash: counts as shown, so it gets cleaned up.
                 if way == Way::Status && !config::get().before.is_empty() {
                     self.shown = Some(Said::default());
@@ -264,6 +269,7 @@ impl Worker {
                     self.shown = None;
                 }
             }
+            Trouble::Skip(code) => self.state = State::Refused(code),
             Trouble::Final(s) => {
                 (self.link, self.shown) = (Link::None, None);
                 self.hold = f64::INFINITY;
@@ -289,6 +295,12 @@ impl Worker {
             Ok(rest) => {
                 self.shown = want;
                 self.hold = now + rest;
+                self.state = self.fine.clone();
+            }
+            Err(t @ Trouble::Skip(_)) => {
+                // The next line may be fine, but this one would not be.
+                self.shown = want;
+                self.fail(way, t, now);
             }
             Err(t) => self.fail(way, t, now),
         }
@@ -299,12 +311,26 @@ fn unix_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
-/// At most 128 of the units Discord counts in, and at least two of them.
+/// What Discord takes, in the units it counts in.
+const ROOM: usize = 128;
+
+/// At most that much of a text, and at least two units.
 fn fit(s: &str) -> String {
+    // Turning a line around adds a mark or more, depending on the words in it.
+    let mut room = ROOM;
+    loop {
+        let t = cut(s, room);
+        match t.encode_utf16().count() {
+            n if n > ROOM => room -= n - ROOM,
+            _ => return t,
+        }
+    }
+}
+
+fn cut(s: &str, room: usize) -> String {
     // Discord lays everything out from the left, which puts the words of a line
     // in two alphabets in the wrong order, and it ignores the marks against that.
     let rtl = lrc::rtl(s);
-    let room = if rtl { 126 } else { 128 };
     let mut n = 0;
     let end = s.char_indices().find(|(_, c)| {
         n += c.len_utf16();
@@ -456,7 +482,7 @@ impl Pipe {
         match self.answer(1.)? {
             Some(j) if j.str("evt") == Some("ERROR") => {
                 let code = j.get("data").and_then(|d| d.num("code")).unwrap_or(0.) as u32;
-                Err(Trouble::Final(State::Refused(code)))
+                Err(Trouble::Skip(code))
             }
             _ => Ok(()),
         }
@@ -602,6 +628,11 @@ mod tests {
             let f = fit(&s);
             assert!(f.encode_utf16().count() <= 128, "{}", f.encode_utf16().count());
             assert_eq!(f == s, s.encode_utf16().count() <= 128);
+        }
+        // Every one of these needs a mark of its own.
+        for n in [10, 16, 17, 18, 60] {
+            let f = fit(&"چراغ 4K ".repeat(n));
+            assert!(f.encode_utf16().count() <= 128 && f.contains("4K"), "{}", f.encode_utf16().count());
         }
     }
 
