@@ -16,6 +16,10 @@
 
 With **Word by word** on, the words in the window light up one after another, like on a karaoke screen. Some songs on LRCLib have exact times for every word. For the rest, the app works them out from the length of the words and the times of the lines, so expect it to be a little off here and there. This part is still in beta, and it's off until you turn it on in the settings.
 
+<p align="center"><img src="docs/player.webp" width="900" alt="Your player, right here: opening the volume, turning on shuffle, skipping to the next song and turning on repeat in Lyric Status"></p>
+
+The buttons under the lyrics control the player you already use, such as Spotify or your browser. Rest the mouse on the speaker to open the volume, and drag the timeline to move along the song. The app only shows the buttons your player allows. Apple Music for Windows, for one, doesn't let other apps shuffle, repeat or move the timeline.
+
 <p align="center"><img src="docs/click.webp" width="900" alt="Click the cover, hear the song: a click on the cover in the Discord card opens the song"></p>
 
 People who see your card can click the cover to open the song. The app looks for it on Spotify first. If no Spotify link turns up, the cover opens the song on Deezer or Apple Music.
@@ -71,7 +75,7 @@ If the app picked the wrong version, press the magnifying glass. You can search 
 - Rest the mouse on the speaker to open the volume, click it to mute, or turn the wheel over it
 - Right-click a line and choose **Play from here** to jump to it
 
-Not every player allows all of that, and the app only shows the buttons that work. Apple Music for Windows, for one, doesn't let other programs move the timeline, shuffle or repeat.
+Not every player allows all of that, and the app only shows the buttons that work.
 
 **The app**
 
@@ -124,6 +128,10 @@ No. The card on your profile goes through the Discord app on your PC, the same w
 ### Can it get my Discord account banned?
 
 The card uses the feature Discord made for this. The optional **Custom status** is different: Discord's rules forbid automating your account with a token, and it can get you banned. The app warns you before you turn it on.
+
+### Why don't I see shuffle and repeat?
+
+Your player doesn't let other apps control them. Apple Music for Windows is one of those. The buttons appear by themselves with a player that does.
 
 ### Where do the lyrics come from?
 
