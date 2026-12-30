@@ -278,7 +278,7 @@ pub enum Align {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Icon {
     Find, Sliders, Close, Back, Copy, Paste, Cut, All, Again, Power, Trash, Window, Music, Chat, Check,
-    Play, Pause, Next, Previous, Quiet, Low, Loud, Heart, Undo, Wave,
+    Play, Pause, Next, Previous, Soft, Quiet, Low, Loud, Heart, Undo, Wave,
     Shuffle, Repeat, Once,
 }
 
@@ -360,7 +360,7 @@ impl Icon {
                 &[(15.4, 8.9), (16.5, 10.3), (16.9, 12.), (16.5, 13.7), (15.4, 15.1)],
                 &[(18., 6.4), (19.8, 8.9), (20.5, 12.), (19.8, 15.1), (18., 17.6)],
             ],
-            Icon::Play | Icon::Pause | Icon::Next | Icon::Previous => &[],
+            Icon::Play | Icon::Pause | Icon::Next | Icon::Previous | Icon::Soft => &[],
         }
     }
     /// Filled shapes on the same grid, their corners rounded by this much.
@@ -371,7 +371,7 @@ impl Icon {
             Icon::Pause => (&[&[(4.9, 3.6), (9.9, 3.6), (9.9, 20.4), (4.9, 20.4)], &[(14.1, 3.6), (19.1, 3.6), (19.1, 20.4), (14.1, 20.4)]], 1.5),
             Icon::Next => (&[&[(1.3, 5.), (12.5, 12.), (1.3, 19.)], &[(12.1, 5.), (23.3, 12.), (12.1, 19.)]], SKIP),
             Icon::Previous => (&[&[(22.7, 5.), (22.7, 19.), (11.5, 12.)], &[(11.9, 5.), (11.9, 19.), (0.7, 12.)]], SKIP),
-            Icon::Quiet | Icon::Low | Icon::Loud => (&[SPEAKER], 1.1),
+            Icon::Soft | Icon::Quiet | Icon::Low | Icon::Loud => (&[SPEAKER], 1.1),
             _ => (&[], 0.),
         }
     }

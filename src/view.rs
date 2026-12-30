@@ -178,8 +178,6 @@ struct State {
     /// Whether the loudness is open, and since when nobody needs it to be.
     wide: bool,
     idle: Option<f64>,
-    /// The colour of the window behind the loudness.
-    tone: u32,
 
     /// From paused, 0, to playing, 1.
     beat: Anim,
@@ -416,7 +414,7 @@ impl State {
         let mut s = Self {
             card, page: Page::Now, slide: None, enter: Anim::still(1.), t: 1., back: false, was: Page::Now,
             hover: None, mouse: None, stir: 0., from: (0, 0), glow: Glow::default(), down: None, focus: None, motion: ui::motion(),
-            held: None, pushed: None, wide: false, idle: None, tone: 0,
+            held: None, pushed: None, wide: false, idle: None,
             moves: [false, false, false, shown.now.can.shuffle == Some(true), shown.now.can.repeat.is_some_and(|r| r != Repeat::Off), false].map(|on| {
                 Move { anim: Anim::still(on as u8 as f32), drawn: on as u8 as f32 }
             }),
@@ -458,18 +456,10 @@ impl State {
         self.back_to = self.empty_card();
         self.back_from = self.back_to.clone();
         self.back_t = Anim::still(1.);
-        self.lay((*self.back_to).clone());
+        self.card.lay((*self.back_to).clone());
         let text = self.field.text();
         self.field = Field::new(self.field_at(), 14. * self.card.k, &text, "Title, artist or a line");
         self.fit_hits();
-    }
-
-    fn lay(&mut self, img: Image) {
-        // What the loudness opens over, so it can cover it without standing out.
-        let b = self.card.bounds();
-        let (x, y) = (self.u(290.) + (img.w - b.w()) / 2, self.u(91.) + (img.h - b.h()) / 2);
-        self.tone = 0xFF00_0000 | img.px[(y * img.w + x) as usize];
-        self.card.lay(img);
     }
 
     /// The card with nothing on it but the colours of the cover.
@@ -542,7 +532,7 @@ impl State {
     }
     /// The bar of a slider, as left and width at 100%.
     fn slot(&self, id: Id) -> (f32, f32) {
-        if id == Id::Time { (22., 356.) } else { (237., 101.) }
+        if id == Id::Time { (22., 356.) } else { (244., 100.) }
     }
     fn help_at(&self) -> Rect {
         self.r(100., 318., 200., 36.)
@@ -648,7 +638,7 @@ impl State {
         let all = self.page == Page::Now;
         if all && n.loud.is_some() {
             if self.wide {
-                o.push((self.r(222., 74., 123., 34.), Id::Loud));
+                o.push((self.r(218., 74., 127., 34.), Id::Loud));
             }
             o.push((self.mute_at(), Id::Mute));
         }
@@ -955,9 +945,9 @@ impl State {
             self.back_at = now;
             if t == 1. {
                 self.back_from = self.back_to.clone();
-                self.lay((*self.back_to).clone());
+                self.card.lay((*self.back_to).clone());
             } else {
-                self.lay(ui::between(&self.back_from, &self.back_to, t));
+                self.card.lay(ui::between(&self.back_from, &self.back_to, t));
             }
         }
         if self.page == Page::Find {
@@ -1264,18 +1254,17 @@ impl State {
     }
 
     /// A thick bar that is filled up to `part`. It swells under the mouse.
-    fn slider(&self, c: &Canvas, id: Id, y: f32, part: f32, hot: f32) {
+    fn slider(&self, c: &Canvas, (x, w): (f32, f32), y: f32, part: f32, hot: f32, solid: f32) {
         let k = self.card.k;
-        let (x, w) = self.slot(id);
         // It grows to the sides too, as if it came closer.
         let (l, w, h) = ((x - 2. * hot) * k, (w + 4. * hot) * k, (6. + 4. * hot) * k);
         let top = y * k - h / 2.;
         // At rest it lies on whole pixels.
         let (l, top) = (l + (l.round() - l) * (1. - hot), top + (top.round() - top) * (1. - hot));
-        c.round_at((l, top, w, h), h / 2., ui::mix(0x2EFF_FFFF, 0x3DFF_FFFF, hot));
+        c.round_at((l, top, w, h), h / 2., ui::fade(ui::mix(0x2EFF_FFFF, 0x3DFF_FFFF, hot), solid));
         let full = w * part.clamp(0., 1.);
         if full > 0.2 {
-            c.within((l, top, w, h), h / 2., || c.round_at((l, top, full, h), 0., ui::mix(0xD9FF_FFFF, 0xFFFF_FFFF, hot)));
+            c.within((l, top, w, h), h / 2., || c.round_at((l, top, full, h), 0., ui::fade(ui::mix(0xD9FF_FFFF, 0xFFFF_FFFF, hot), solid)));
         }
     }
 
@@ -1294,7 +1283,7 @@ impl State {
         c.label(&at, self.r(22., y, 100., 17.), 12. * k, false, color, Align::Left);
         if !left.is_empty() {
             c.label(&left, self.r(278., y, 100., 17.), 12. * k, false, color, Align::Right);
-            self.slider(c, Id::Time, 473.5, held.unwrap_or(s.part), hot);
+            self.slider(c, self.slot(Id::Time), 473.5, held.unwrap_or(s.part), hot, 1.);
         }
         for (r, id) in self.items().into_iter().filter(|i| i.1 == Id::Time) {
             self.ring(c, id, r, 8.);
@@ -1350,32 +1339,23 @@ impl State {
         }
     }
 
-    /// A round button with a speaker, which opens into a slider.
+    /// A round button with a speaker. The mouse opens it into a bar like the time's, with
+    /// a smaller speaker at its quiet end.
     fn loudness(&self, c: &Canvas) {
         let k = self.card.k;
         let (t, m) = (self.moves[LOUD].drawn, self.mute_at());
-        let hot = self.glow.level(m).max(t);
-        let l = m.l as f32 + (222. * k - m.l as f32) * t;
-        let area = (l, m.t as f32, m.r as f32 - l, m.h() as f32);
-        // Solid, as it opens over the end of a long name, which fades out before it gets there.
-        for i in (1..=12).filter(|_| t > 0.) {
-            let g = i as f32 * 2. * k;
-            c.round_at((area.0 - g, area.1, area.2 + g, area.3), area.3 / 2., ui::fade(self.tone, 0.2 * t));
-        }
-        c.round_at(area, area.3 / 2., ui::mix(self.tone, 0xFFFF_FFFF, 0.09 + 0.07 * hot));
-        let shown = ((t - 0.35) / 0.65).max(0.);
-        if shown > 0. {
-            // It is uncovered from the speaker outwards.
-            c.within(area, area.3 / 2., || {
-                let v = self.loud();
-                let (x, w) = self.slot(Id::Loud);
-                let h = (6. + 3. * self.lit(Id::Loud)) * k;
-                let bar = (x * k, 91. * k - h / 2., w * k, h);
-                c.round_at(bar, h / 2., ui::fade(0x33FF_FFFF, shown));
-                if v > 0.002 {
-                    c.within(bar, h / 2., || c.round_at((bar.0, bar.1, bar.2 * v, h), 0., ui::fade(0xFFFF_FFFF, shown)));
-                }
-            });
+        let (over, hot) = (self.glow.level(m), self.lit(Id::Loud));
+        // The button makes way for the bar, and only shows again under the mouse.
+        c.round(m, 17. * k, ui::fade(0xFFFF_FFFF, 0.09 * (1. - t) + 0.07 * over), 0);
+        if t > 0. {
+            // It grows out of the speaker.
+            let (x, w) = self.slot(Id::Loud);
+            let l = x + w * (1. - t);
+            let solid = (t * 1.6).min(1.);
+            self.slider(c, (l, w * t), 91., self.loud(), hot, solid);
+            let shown = ((t - 0.5) * 2.).max(0.);
+            let color = ui::mix(0x99FF_FFFF, 0xFFFF_FFFF, hot);
+            c.icon(Icon::Soft, (l - 16. - 2. * hot) * k, 83. * k, 16. * k, ui::fade(color, shown));
         }
         let i = match self.loud() {
             v if v < 0.005 => Icon::Quiet,
@@ -1384,10 +1364,30 @@ impl State {
         };
         let n = 18. * k * self.size(Id::Mute);
         let (mx, my) = ((m.l + m.r) as f32 / 2., (m.t + m.b) as f32 / 2.);
-        c.icon(i, mx - n / 2., my - n / 2., n, ui::mix(0xCCFF_FFFF, 0xFFFF_FFFF, hot));
+        c.icon(i, mx - n / 2., my - n / 2., n, ui::mix(0xCCFF_FFFF, 0xFFFF_FFFF, over.max(hot)));
         self.ring(c, Id::Mute, m.grow(-self.u(1.)), 16.);
         if self.focus == Some(Id::Loud) {
-            self.ring(c, Id::Loud, self.r(226., 77., 118., 28.), 12.);
+            self.ring(c, Id::Loud, self.r(219., 77., 126., 28.), 12.);
+        }
+    }
+
+    /// A line about the song. Its end dissolves where the loudness opens.
+    fn about(&self, c: &Canvas, text: &str, r: Rect, size: f32, bold: bool, color: u32) {
+        let t = self.moves[LOUD].drawn;
+        if t <= 0. || self.shown.now.loud.is_none() {
+            return c.label(text, r, size, bold, color, Align::Left);
+        }
+        let step = self.u(3.).max(1);
+        // The letters themselves fade, so whatever is behind them stays as it is.
+        // They are out of the way before the bar gets there.
+        let from = self.u(344. - 162. * (t * 1.4).min(1.));
+        c.inside(Rect { r: from.min(r.r), ..r }, || c.label(text, r, size, bold, color, Align::Left));
+        for i in 0..10 {
+            let l = from + i * step;
+            let part = Rect { l, r: (l + step).min(r.r), ..r };
+            if part.l < part.r {
+                c.inside(part, || c.label(text, r, size, bold, ui::fade(color, 1. - (i as f32 + 0.5) / 10.), Align::Left));
+            }
         }
     }
 
@@ -1450,8 +1450,8 @@ impl State {
             }
             let named = !s.now.song.artist.is_empty();
             let room = if s.now.loud.is_some() { 244. } else { 288. };
-            c.label(&s.now.song.title, self.r(92., if named { 69. } else { 79. }, room, 24.), 17. * k, true, ui::fade(WHITE, a), Align::Left);
-            c.label(&s.now.song.artist, self.r(92., 92., room, 19.), 13. * k, false, ui::fade(SOFT, a), Align::Left);
+            self.about(c, &s.now.song.title, self.r(92., if named { 69. } else { 79. }, room, 24.), 17. * k, true, ui::fade(WHITE, a));
+            self.about(c, &s.now.song.artist, self.r(92., 92., room, 19.), 13. * k, false, ui::fade(SOFT, a));
         }
         if let Some((title, about, button)) = empty(s.now.words) {
             // Quiet has the whole window to itself, so it sits a little higher.
@@ -2373,6 +2373,9 @@ mod tests {
         (s.mouse, s.down) = (None, None);
         s.hover = Some(Id::Loud);
         save(&mut s, "loud-open");
+        let mut half = window(&n, 1.5);
+        half.moves[LOUD] = Move { anim: Anim::still(0.45), drawn: 0.45 };
+        save(&mut half, "loud-half");
         s.hover = Some(Id::Time);
         save(&mut s, "time-hover");
         assert!(!s.wide, "the loudness closes again");
@@ -2384,6 +2387,9 @@ mod tests {
         save(&mut s, "keys-few");
         let mut s = window(&song(true), 1.);
         save(&mut s, "now-fa");
+        s.hover = Some(Id::Mute);
+        save(&mut s, "loud-fa");
+        s.hover = None;
         s.motion = false;
         s.go(Page::Find, none);
         s.focus = None;
