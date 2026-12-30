@@ -142,17 +142,96 @@ pub fn at(lines: &[Line], ms: f64) -> Option<usize> {
     lines.partition_point(|l| l.at as f64 <= ms).checked_sub(1)
 }
 
+fn right(c: char) -> bool {
+    // The comma and the percent sign have no direction, like ours.
+    !matches!(c, '،' | '٪') && matches!(c as u32, 0x590..=0x8FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFC | 0x1_E800..=0x1_EFFF)
+}
+
 /// True for text that runs from right to left, even with a few Latin words in it.
 pub fn rtl(text: &str) -> bool {
-    let (mut right, mut left) = (0, 0);
+    let (mut r, mut l) = (0, 0);
     for c in text.chars() {
-        match c as u32 {
-            0x590..=0x8FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFC | 0x1_E800..=0x1_EFFF => right += 1,
-            _ if c.is_alphabetic() => left += 1,
+        match c {
+            _ if right(c) => r += 1,
+            _ if c.is_alphabetic() => l += 1,
             _ => {}
         }
     }
-    right * 5 > (right + left) * 2
+    r * 5 > (r + l) * 2
+}
+
+/// Rearranges a line that runs from right to left, so that it looks right in a place
+/// that lays everything out from the left. The words of each alphabet are turned the
+/// right way by whoever draws them, so only the stretches change places.
+pub fn from_left(text: &str) -> String {
+    #[derive(PartialEq, Clone, Copy)]
+    enum Way {
+        Right,
+        Left,
+        Between,
+    }
+    let mut parts: Vec<(Way, String)> = vec![];
+    let mut gap = String::new();
+    for c in text.chars() {
+        let last = parts.last().map(|p| p.0);
+        let way = match c {
+            // Numbers go along with the word before them.
+            _ if c.is_numeric() => last.unwrap_or(Way::Left),
+            _ if right(c) => Way::Right,
+            _ if c.is_alphabetic() => Way::Left,
+            _ => {
+                gap.push(c);
+                continue;
+            }
+        };
+        let gap = std::mem::take(&mut gap);
+        match parts.last_mut().filter(|p| p.0 == way) {
+            Some(p) => p.1 += &gap,
+            None => {
+                // In "4K" the number belongs to what follows it.
+                let (mut gap, mut own) = (gap, String::new());
+                if let Some((_, p)) = parts.last_mut().filter(|_| way == Way::Left && gap.is_empty()) {
+                    own = p.split_off(p.trim_end_matches(char::is_numeric).len());
+                    if !own.is_empty() {
+                        gap = p.split_off(p.trim_end_matches(|c: char| !right(c) && !c.is_alphanumeric()).len());
+                    }
+                }
+                parts.extend([(Way::Between, gap), (way, own)]);
+            }
+        }
+        parts.last_mut().unwrap().1.push(c);
+    }
+    parts.push((Way::Between, gap));
+    // Says so, for places that go by the first letter.
+    let mut o = String::from("\u{200e}");
+    for (way, s) in parts.iter().rev() {
+        if *way != Way::Between {
+            // A number would join the words before it.
+            if s.starts_with(char::is_numeric) {
+                o.push('\u{200e}');
+            }
+            o += s;
+            continue;
+        }
+        // What stands between them has no direction of its own, so it is turned here.
+        let mut signs: Vec<String> = vec![];
+        for c in s.chars() {
+            let flag = |c: char| ('\u{1f1e6}'..='\u{1f1ff}').contains(&c);
+            let joins = matches!(c, '\u{fe0f}' | '\u{200d}' | '\u{20e3}' | '\u{1f3fb}'..='\u{1f3ff}');
+            match signs.last_mut().filter(|l| joins || l.ends_with('\u{200d}') || flag(c) && l.ends_with(flag)) {
+                Some(l) => l.push(c),
+                None => signs.push(mirror(c).into()),
+            }
+        }
+        o.extend(signs.into_iter().rev());
+    }
+    o
+}
+
+/// Brackets as they look from the other side.
+fn mirror(c: char) -> char {
+    const PAIRS: [char; 10] = ['(', ')', '[', ']', '{', '}', '<', '>', '«', '»'];
+    PAIRS.iter().position(|p| *p == c).map_or(c, |i| PAIRS[i ^ 1])
 }
 
 #[cfg(test)]
@@ -208,6 +287,47 @@ mod tests {
         let on = |ms| at(&l, ms);
         assert_eq!([on(-5.), on(0.), on(999.9), on(1000.), on(1999.), on(2000.), on(3999.), on(9e9)], [None, None, None, Some(0), Some(0), Some(2), Some(2), Some(3)]);
         assert_eq!(at(&[], 5.), None);
+    }
+
+    #[test]
+    fn mixed_lines_look_right_from_the_left() {
+        for (line, turned) in [
+            ("چراغ", "چراغ"),
+            ("داره با من bitch", "bitch داره با من"),
+            ("چراغ rain on دریا", "دریا rain on چراغ"),
+            ("(remix) چراغ، boy!", "!boy ،چراغ (remix)"),
+            ("چراغ (دریا)", "(چراغ (دریا"),
+            ("چراغ 12", "چراغ 12"),
+            ("چراغ دریا،", "،چراغ دریا"),
+            ("چراغ 12 boy", "boy چراغ 12"),
+            ("چراغ 👍🏽🇮🇷", "🇮🇷👍🏽 چراغ"),
+        ] {
+            assert_eq!(from_left(line), format!("\u{200e}{turned}"));
+        }
+        assert_eq!(from_left("چراغ 4K"), "\u{200e}\u{200e}4K چراغ");
+        assert_eq!(from_left("12 چراغ"), "\u{200e}چراغ \u{200e}12");
+    }
+
+    /// Writes a page on which a browser can check both orders: LYRICS is the folder.
+    #[test]
+    #[ignore]
+    fn page_of_mixed_lines() {
+        let signs = ["چراغ", "دریا", "boy", "rain on", "12", "(", ")", "!", "،", "؟", " ", " ", "♪", "،", "it's", "«", "»", "۳"];
+        let mut n = 7u32;
+        let mut rows = String::new();
+        for _ in 0..400 {
+            let mut line = String::from("کنار");
+            for _ in 0..n % 9 + 1 {
+                n = n.wrapping_mul(1_103_515_245).wrapping_add(12_345) >> 1;
+                line += signs[(n >> 8) as usize % signs.len()];
+            }
+            line = line.trim().into();
+            if rtl(&line) {
+                rows += &format!("<p dir=rtl>{line}</p><p dir=ltr>{}</p>\n", from_left(&line));
+            }
+        }
+        let to = std::path::Path::new(&std::env::var("LYRICS").unwrap()).join("mixed.html");
+        std::fs::write(to, format!("<!doctype html><meta charset=utf-8><style>p{{width:max-content;font:20px Segoe UI}}</style>{rows}")).unwrap();
     }
 
     #[test]

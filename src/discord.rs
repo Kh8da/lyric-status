@@ -302,7 +302,7 @@ fn unix_ms() -> i64 {
 /// At most 128 of the units Discord counts in, and at least two of them.
 fn fit(s: &str) -> String {
     // Discord lays everything out from the left, which puts the words of a line
-    // in two alphabets in the wrong order. These marks keep it together.
+    // in two alphabets in the wrong order, and it ignores the marks against that.
     let rtl = lrc::rtl(s);
     let room = if rtl { 126 } else { 128 };
     let mut n = 0;
@@ -315,7 +315,7 @@ fn fit(s: &str) -> String {
         _ if s.encode_utf16().count() < 2 => format!("{s} \u{200b}"),
         _ => s.into(),
     };
-    if rtl { format!("\u{2067}{text}\u{2069}") } else { text }
+    if rtl { lrc::from_left(&text) } else { text }
 }
 
 /// The card on the profile: the song, the line under it, then the album.
@@ -597,7 +597,7 @@ mod tests {
     fn lines_fit_what_discord_takes() {
         assert_eq!(fit("♪").encode_utf16().count(), 3);
         assert_eq!(fit("Hello"), "Hello");
-        assert_eq!(fit("چراغ on"), "\u{2067}چراغ on\u{2069}");
+        assert_eq!(fit("چراغ on"), "\u{200e}on چراغ");
         for s in ["a".repeat(128), "a".repeat(129), "ی".repeat(300), "🎵".repeat(80)] {
             let f = fit(&s);
             assert!(f.encode_utf16().count() <= 128, "{}", f.encode_utf16().count());
