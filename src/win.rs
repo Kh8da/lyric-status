@@ -1,7 +1,10 @@
 //! Small helpers shared by all windows.
 
 use crate::geom::Rect;
-use std::ptr::{null, null_mut};
+use std::{
+    ptr::{null, null_mut},
+    sync::{mpsc::{channel, Sender}, OnceLock},
+};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Dwm::DwmFlush, Gdi::*},
@@ -114,13 +117,31 @@ pub fn work_area(p: (i32, i32)) -> Rect {
 /// Posted by `next_frame`.
 pub const WM_FRAME: u32 = WM_APP + 40;
 
-/// Waits for the screen to refresh, then asks the window for another frame.
-/// Only used while something is moving, so an idle window costs nothing.
+/// Asks the window for another frame once the screen has refreshed. Only used
+/// while something is moving, so an idle window costs nothing.
+///
+/// The waiting is done on a thread of its own. Done here, it would leave no time
+/// between two frames, and Windows only looks at the mouse when nothing else is
+/// queued: dragging a window would stall for as long as something in it moves.
 pub fn next_frame(h: HWND) {
-    unsafe {
-        DwmFlush();
-        PostMessageW(h, WM_FRAME, 0, 0);
-    }
+    static ASK: OnceLock<Sender<usize>> = OnceLock::new();
+    let ask = ASK.get_or_init(|| {
+        let (to, from) = channel::<usize>();
+        std::thread::spawn(move || {
+            while let Ok(first) = from.recv() {
+                unsafe { DwmFlush() };
+                // Whoever asked in the meantime gets this frame too.
+                let mut all: Vec<usize> = [first].into_iter().chain(from.try_iter()).collect();
+                all.sort_unstable();
+                all.dedup();
+                for h in all {
+                    unsafe { PostMessageW(h as HWND, WM_FRAME, 0, 0) };
+                }
+            }
+        });
+        to
+    });
+    let _ = ask.send(h as usize);
 }
 
 /// Handles messages until the program should end.
@@ -140,6 +161,46 @@ pub fn run_messages() {
             }
             TranslateMessage(&m);
             DispatchMessageW(&m);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "system" fn always_moving(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        match msg {
+            WM_FRAME => next_frame(h),
+            WM_NCDESTROY => drop(take::<()>(h)),
+            _ => return DefWindowProcW(h, msg, w, l),
+        }
+        0
+    }
+
+    /// While a window is dragged, Windows hands out the messages itself: posted ones
+    /// first, then the mouse, then timers. If timers get their turn during an
+    /// animation, so does the mouse.
+    #[test]
+    fn animations_leave_room_for_the_mouse() {
+        unsafe {
+            let h = create("LyricStatusTest", "", always_moving, 0, WS_POPUP, Rect::xywh(0, 0, 9, 9), ());
+            next_frame(h);
+            SetTimer(h, 1, 10, None);
+            let (start, mut frames, mut turns) = (std::time::Instant::now(), 0, 0);
+            let mut m: MSG = std::mem::zeroed();
+            while start.elapsed().as_millis() < 1000 && GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+                match m.message {
+                    WM_FRAME => frames += 1,
+                    WM_TIMER => turns += 1,
+                    _ => {}
+                }
+                DispatchMessageW(&m);
+            }
+            DestroyWindow(h);
+            println!("{frames} frames, {turns} turns");
+            assert!(frames >= 20, "it kept moving: {frames}");
+            assert!(turns >= 30, "the rest got its turn: {turns}");
         }
     }
 }
