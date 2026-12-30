@@ -14,6 +14,7 @@ use crate::{
     menu::{self, Entry},
     note,
     pixels::Image,
+    plan,
     store,
     sync::Take,
     ui,
@@ -97,6 +98,10 @@ thread_local! {
     static NOW: RefCell<Now> = RefCell::default();
     static TASKBAR: Cell<u32> = const { Cell::new(0) };
     static TRIES: Cell<u32> = const { Cell::new(0) };
+    /// When the song before this one began.
+    static BEGAN: Cell<f64> = const { Cell::new(-9.) };
+    /// When a cover was last looked for.
+    static LOOKED: Cell<f64> = const { Cell::new(-9.) };
 }
 
 /// The song that lyrics are wanted for, so older lookups can stop early.
@@ -238,7 +243,12 @@ fn new_song(song: Song, r: Report, t: f64) {
         if (&n.song.title, &n.song.artist) == (&song.title, &song.artist) && !first {
             // Only the album or the length became known.
             n.clock.hear(r, t);
-            let late = n.words != Words::Here && n.song.secs == 0. && song.secs > 0.;
+            let timed = n.song.secs == 0. && song.secs > 0.;
+            let late = n.words != Words::Here && timed;
+            if timed && n.web_cover.as_ref().is_some_and(|a| a.cover.is_empty()) {
+                // Some covers can only be told apart by the length.
+                n.web_cover = None;
+            }
             n.song = song.clone();
             return !late;
         }
@@ -251,6 +261,7 @@ fn new_song(song: Song, r: Report, t: f64) {
         return;
     }
     listen();
+    let skipping = ui::now() - BEGAN.replace(ui::now()) < 2.;
     TURN.fetch_add(1, SeqCst);
     TRIES.set(0);
     // The one for the song before would ask about this one.
@@ -261,7 +272,7 @@ fn new_song(song: Song, r: Report, t: f64) {
         None if lrclib::worth_asking(&song) => {
             put(Words::Looking, vec![]);
             // Skipping through songs should not send a request for each of them.
-            unsafe { SetTimer(MAIN.get(), LOOKUP, 400, None) };
+            unsafe { SetTimer(MAIN.get(), LOOKUP, if skipping { 400 } else { 10 }, None) };
         }
         None => put(Words::Missing, vec![]),
     }
@@ -314,7 +325,9 @@ pub fn bare(n: &Now) -> bool {
 /// What Discord should show now.
 fn wanted(n: &Now, c: &config::Config) -> Option<Said> {
     let lyric = n.words == Words::Here;
-    let bare = c.always && bare(n);
+    // A card for the song itself need not wait for its lyrics. A status would only change twice.
+    let soon = n.words == Words::Looking && !c.status && lrclib::worth_asking(&n.song);
+    let bare = c.always && (bare(n) || soon);
     if !c.on || !(lyric || bare) || (!n.clock.playing && c.clear_on_pause) {
         return None;
     }
@@ -344,14 +357,31 @@ fn wanted(n: &Now, c: &config::Config) -> Option<Said> {
     Some(s)
 }
 
+/// Adds all the lines and their times. Discord's own thread takes it from there.
+fn with_cues(mut s: Said, n: &Now, c: &config::Config) -> Said {
+    if s.lyric && n.clock.playing {
+        let intro = format!("{} {}", lrc::BREAK, if c.status { &s.title } else { &s.artist });
+        s.cues = plan::cues(&n.lines, c.words, intro.trim_end());
+        s.rate = n.clock.rate();
+        s.zero = unix_ms() - position(n) / s.rate;
+        s.head = if c.status && c.title { format!("{} · ", s.title) } else { String::new() };
+    }
+    s
+}
+
+fn unix_ms() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0., |d| d.as_secs_f64() * 1000.)
+}
+
 /// Passes the line on to Discord and the tray's panel.
 fn tell() {
     let (n, c) = (now(), config::get());
-    let want = wanted(&n, &c);
-    if want.is_some() && !c.status && n.web_cover.is_none() && lrclib::worth_asking(&n.song) {
+    if n.web_cover.is_none() && needs_cover(&n, &c) {
         find_cover(&n);
     }
-    discord::show(want);
+    let n = now();
+    let want = wanted(&n, &c).map(|s| with_cues(s, &n, &c));
+    discord::show(want, n.words == Words::Looking && n.clock.playing);
     note::sing(playing);
 }
 
@@ -372,21 +402,45 @@ pub fn shown(n: &Now) -> (String, bool) {
     (why.into(), false)
 }
 
-/// Looks for the cover on the web, once for each song.
+/// Whether the cover is on show, or will be should the lyrics turn up. It is looked
+/// for at the same time as they are, so the two are ready together.
+fn needs_cover(n: &Now, c: &config::Config) -> bool {
+    let soon = c.on && n.words == Words::Looking && n.clock.playing;
+    !c.status && lrclib::worth_asking(&n.song) && (soon || wanted(n, c).is_some())
+}
+
+/// Looks for the cover on the web, once for each song. One that was found before is
+/// there at once.
 fn find_cover(n: &Now) {
-    NOW.with(|n| n.borrow_mut().web_cover = Some(Art::default()));
+    let known = art::known(&n.song);
+    NOW.with(|n| n.borrow_mut().web_cover = Some(known.clone().unwrap_or_default()));
+    if known.as_ref().is_some_and(Art::on_spotify) {
+        return;
+    }
     let (main, turn, song) = (MAIN.get() as usize, n.turn, n.song.clone());
     COVER.store(turn, SeqCst);
+    let skipping = ui::now() - LOOKED.replace(ui::now()) < 2.;
     std::thread::spawn(move || {
         // Not for songs that are only skipped past.
-        std::thread::sleep(Duration::from_millis(700));
-        if COVER.load(SeqCst) == turn {
-            if let Some(art) = art::find(&song) {
-                send(main, WM_ART, (turn, art.clone()));
-                if let Some(page) = art::spotify(&song) {
-                    send(main, WM_ART, (turn, Art { page, ..art }));
-                }
-            }
+        if skipping {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        if COVER.load(SeqCst) != turn {
+            return;
+        }
+        let new = known.is_none();
+        let Some(mut art) = known.or_else(|| art::find(&song)) else { return };
+        if new {
+            send(main, WM_ART, (turn, art.clone()));
+        }
+        let page = art::spotify(&song);
+        if let Some(page) = &page {
+            art.page = page.clone();
+            send(main, WM_ART, (turn, art.clone()));
+        }
+        // Without its length, it may have been taken for another version.
+        if (new || page.is_some()) && song.secs > 0. {
+            art::keep(&song, &art);
         }
     });
 }
@@ -812,9 +866,29 @@ mod tests {
         let s = wanted(&n, &c).unwrap();
         assert_eq!((s.line.as_str(), s.lyric, s.until), ("♪ Lanterns · Nora", false, s.until));
         n.words = Words::Looking;
+        assert!(!wanted(&n, &c).unwrap().lyric, "the card is there at once");
+        c.status = true;
         assert!(wanted(&n, &c).is_none(), "the lyrics may come any moment");
+        (c.status, c.always) = (false, false);
+        assert!(wanted(&n, &c).is_none(), "there may be none");
+        c.always = true;
         n.words = Words::Quiet;
         assert!(wanted(&n, &c).is_none());
+    }
+
+    #[test]
+    fn the_cover_is_looked_for_along_with_the_lyrics() {
+        let mut c = config::Config::default();
+        let looking = |playing| Now { words: Words::Looking, lines: Rc::default(), on: None, ..at(0., playing) };
+        assert!(needs_cover(&looking(true), &c) && needs_cover(&at(12_000., true), &c));
+        assert!(!needs_cover(&looking(false), &c));
+        assert!(!needs_cover(&Now { words: Words::Missing, ..looking(true) }, &c), "it will not be shown");
+        let video = Now { song: Song { title: "A video".into(), ..Default::default() }, ..looking(true) };
+        assert!(!needs_cover(&video, &c), "nobody else's business");
+        c.status = true;
+        assert!(!needs_cover(&looking(true), &c), "a status has no cover");
+        (c.status, c.on) = (false, false);
+        assert!(!needs_cover(&looking(true), &c));
     }
 
     #[test]

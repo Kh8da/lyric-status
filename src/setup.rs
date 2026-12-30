@@ -234,7 +234,7 @@ pub fn uninstall(dir: &Path, keep_data: bool, say: impl Fn(f32, &str)) -> Result
     Ok(())
 }
 
-/// Deletes the settings and the saved lyrics, and nothing else that may be there.
+/// Deletes the settings, the saved lyrics and the links to covers, and nothing else that may be there.
 fn forget(data: &Path) {
     let lyrics = data.join("lyrics");
     for f in fs::read_dir(&lyrics).into_iter().flatten().flatten() {
@@ -243,7 +243,7 @@ fn forget(data: &Path) {
         }
     }
     let _ = fs::remove_dir(lyrics);
-    for f in ["settings.ini", "settings.tmp"] {
+    for f in ["settings.ini", "settings.tmp", "covers.txt", "covers.tmp"] {
         let _ = fs::remove_file(data.join(f));
     }
     let _ = fs::remove_dir(data);
@@ -308,11 +308,11 @@ mod tests {
     fn forgetting_leaves_other_files_alone() {
         let d = std::env::temp_dir().join("LyricStatus forget test");
         fs::create_dir_all(d.join("lyrics")).unwrap();
-        for f in ["settings.ini", "lyrics/a.lrc", "lyrics/mine.txt"] {
+        for f in ["settings.ini", "covers.txt", "lyrics/a.lrc", "lyrics/mine.txt"] {
             fs::write(d.join(f), "x").unwrap();
         }
         forget(&d);
-        assert!(!d.join("settings.ini").exists() && !d.join("lyrics/a.lrc").exists());
+        assert!(!d.join("settings.ini").exists() && !d.join("covers.txt").exists() && !d.join("lyrics/a.lrc").exists());
         assert!(d.join("lyrics/mine.txt").exists());
         fs::remove_dir_all(d).unwrap();
     }

@@ -2,9 +2,15 @@
 //! needs one that is on the web, and opens the page when someone clicks on it.
 
 use crate::{
+    config,
     http::{escape, Host},
     json::Json,
-    matching::{self, Found, Song},
+    matching::{self, simple, Found, Song},
+};
+use std::{
+    path::PathBuf,
+    sync::{mpsc::channel, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 /// Where a song's cover is, and the page that belongs to it.
@@ -23,15 +29,22 @@ const LONGEST: usize = 256;
 pub fn find(song: &Song) -> Option<Art> {
     let (title, artist) = matching::readings(song).into_iter().next()?;
     let words = escape(format!("{artist} {title}").trim());
-    let ask = |host: &str, path: String| Host::new(host)?.ask("GET", &path, "", "");
-    // Neither of them has every song.
-    let shops: [&dyn Fn() -> Option<Vec<Offer>>; 2] = [
-        &|| Some(deezer(&ask("api.deezer.com", format!("/search?limit=15&q={words}"))?.body)),
-        &|| Some(apple(&ask("itunes.apple.com", format!("/search?media=music&entity=song&limit=15&term={words}"))?.body)),
+    // Neither of them has every song, so both are asked at once and the first cover wins.
+    let shops: [(&str, String, fn(&str) -> Vec<Offer>); 2] = [
+        ("api.deezer.com", format!("/search?limit=15&q={words}"), deezer),
+        ("itunes.apple.com", format!("/search?media=music&entity=song&limit=15&term={words}"), apple),
     ];
+    let (to, from) = channel();
+    for (host, path, read) in shops {
+        let to = to.clone();
+        std::thread::spawn(move || {
+            let reply = Host::new(host).and_then(|h| h.ask("GET", &path, "", ""));
+            let _ = to.send(reply.map_or(vec![], |r| read(&r.body)));
+        });
+    }
+    drop(to);
     let mut seen = vec![];
-    for shop in shops {
-        let offers = shop().unwrap_or_default();
+    for offers in from {
         if let Some(art) = pick(song, &offers) {
             return Some(art);
         }
@@ -39,6 +52,79 @@ pub fn find(song: &Song) -> Option<Art> {
     }
     // Some are only there as a short clip, with the right cover all the same.
     pick(&Song { secs: 0., ..song.clone() }, &seen)
+}
+
+// ---- covers that were found before ----
+
+/// Covers are looked for again after this many days, as shops move them now and then.
+const FRESH: u64 = 30;
+const MOST: usize = 500;
+
+struct Kept {
+    song: String,
+    day: u64,
+    art: Art,
+}
+
+/// Oldest first. None until the file has been read.
+static KEPT: Mutex<Option<Vec<Kept>>> = Mutex::new(None);
+
+pub fn file() -> PathBuf {
+    config::folder().join("covers.txt")
+}
+
+fn today() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86_400)
+}
+
+fn key(s: &Song) -> String {
+    format!("{}|{}", simple(&s.title), simple(&s.artist))
+}
+
+fn read(text: &str, today: u64) -> Vec<Kept> {
+    let one = |l: &str| {
+        let mut p = l.split('\t');
+        let (song, day, cover, page) = (p.next()?, p.next()?.parse::<u64>().ok()?, p.next()?, p.next()?);
+        let good = day <= today && today - day < FRESH && cover.starts_with("https://") && cover.len() <= LONGEST && page.len() <= LONGEST;
+        good.then(|| Kept { song: song.into(), day, art: Art { cover: cover.into(), page: page.into() } })
+    };
+    text.lines().filter_map(one).collect()
+}
+
+fn with_kept<T>(f: impl FnOnce(&mut Vec<Kept>) -> T) -> T {
+    let mut held = KEPT.lock().unwrap();
+    f(held.get_or_insert_with(|| read(&std::fs::read_to_string(file()).unwrap_or_default(), today())))
+}
+
+/// The cover of a song that was played before.
+pub fn known(song: &Song) -> Option<Art> {
+    let song = key(song);
+    with_kept(|all| all.iter().find(|k| k.song == song).map(|k| k.art.clone()))
+}
+
+/// Remembers a cover for the next time. Not being able to only costs time.
+pub fn keep(song: &Song, art: &Art) {
+    if [&art.cover, &art.page].iter().any(|u| u.contains(char::is_control)) {
+        return;
+    }
+    let song = key(song);
+    with_kept(|all| {
+        all.retain(|k| k.song != song);
+        all.push(Kept { song, day: today(), art: art.clone() });
+        let extra = all.len().saturating_sub(MOST);
+        all.drain(..extra);
+        let text: String = all.iter().map(|k| format!("{}\t{}\t{}\t{}\n", k.song, k.day, k.art.cover, k.art.page)).collect();
+        let _ = config::write(&file(), &text);
+    });
+}
+
+const SPOTIFY: &str = "https://open.spotify.com/";
+
+impl Art {
+    /// Whether it leads to Spotify, which is the page looked for first.
+    pub fn on_spotify(&self) -> bool {
+        self.page.starts_with(SPOTIFY)
+    }
 }
 
 /// The song's page on Spotify. Spotify itself only answers those with an account,
@@ -56,7 +142,7 @@ pub fn spotify(song: &Song) -> Option<String> {
 fn spotify_page(body: &str) -> Option<String> {
     let j = Json::parse(body)?;
     let Json::Str(id) = j.list().first()?.get("spotify_track_ids")?.list().first()? else { return None };
-    (id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| format!("https://open.spotify.com/track/{id}"))
+    (id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| format!("{SPOTIFY}track/{id}"))
 }
 
 /// A page to send people to, or nothing if it is not where it should be.
@@ -111,6 +197,24 @@ mod tests {
     }
 
     #[test]
+    fn covers_are_remembered() {
+        let song = |t: &str| Song { title: t.into(), artist: "Nora".into(), ..Default::default() };
+        let art = Art { cover: "https://a.test/c.jpg".into(), page: "https://open.spotify.com/track/1".into() };
+        let _ = std::fs::remove_file(file());
+        assert_eq!(known(&song("Kept")), None);
+        keep(&song("Kept"), &art);
+        assert_eq!(known(&song("kept")), Some(art.clone()));
+        assert_eq!(known(&song("Another")), None);
+        keep(&song("Bad"), &Art { cover: "https://a.test/\n".into(), ..art.clone() });
+        assert_eq!(known(&song("Bad")), None);
+        // As it is in the file, for the next start.
+        let text = std::fs::read_to_string(file()).unwrap();
+        let find = |day: u64| read(&text, day).into_iter().find(|k| k.song == "kept|nora").map(|k| k.art);
+        assert_eq!((find(today()), find(today() + FRESH)), (Some(art), None));
+        assert!(read("x\nkept|nora\t1\tfile://c\t\n\t\t\t", 1).is_empty());
+    }
+
+    #[test]
     fn reads_spotify_pages() {
         let body = |ids: &str| format!(r#"[{{"recording_mbid":null,"track_name":"Lanterns","spotify_track_ids":[{ids}]}}]"#);
         assert_eq!(spotify_page(&body(r#""0123456789abcdefABCDEF","x""#)).as_deref(), Some("https://open.spotify.com/track/0123456789abcdefABCDEF"));
@@ -126,7 +230,9 @@ mod tests {
         for (title, artist, secs) in [("Blinding Lights", "The Weeknd", 200.), ("Taghdir", "Shadmehr Aghili", 0.), ("Fall", "Sajad Shahi", 0.), ("پل", "گوگوش", 0.), ("Dashte Parvaneha (feat. Sogand)", "Koorosh", 244.), ("Get Lucky", "Daft Punk", 369.),
             ("Bachegia", "Wantons, Koorosh & Sami Low", 290.), ("Ghalbam (feat. Navid, Papa Matt, Rokh, Ahood, Roody & Atour)", "Rez", 352.), ("Adamaye Kiri", "Koorosh", 134.), ("teeth", "blair", 120.), ("Wave", "XE Vamp & paablow", 224.)] {
             let song = Song { title: title.into(), artist: artist.into(), secs, ..Default::default() };
-            println!("{title}: {:?} {:?}", find(&song), spotify(&song));
+            let start = std::time::Instant::now();
+            let art = find(&song);
+            println!("{title}: {} ms {art:?} {:?}", start.elapsed().as_millis(), spotify(&song));
         }
     }
 }

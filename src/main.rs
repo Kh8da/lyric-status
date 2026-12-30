@@ -24,6 +24,7 @@ mod media;
 mod menu;
 mod note;
 mod pixels;
+mod plan;
 mod reg;
 mod screen;
 mod secret;

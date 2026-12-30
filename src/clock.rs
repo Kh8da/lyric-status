@@ -35,6 +35,11 @@ impl Clock {
         if self.playing { self.at + (now - self.since).max(0.) * self.rate } else { self.at }
     }
 
+    /// How fast it goes. 1 is normal.
+    pub fn rate(&self) -> f64 {
+        if self.rate > 0. { self.rate } else { 1. }
+    }
+
     /// How long until the song reaches `ms`. None while it stands still.
     pub fn until(&self, ms: f64, now: f64) -> Option<f64> {
         self.playing.then(|| (ms - self.at(now)).max(0.) / self.rate)

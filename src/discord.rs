@@ -6,7 +6,9 @@ use crate::{
     config,
     http::Host,
     json::{quote, Json},
-    lrc, secret, setup,
+    lrc,
+    plan::{self, Cue},
+    secret, setup,
 };
 use std::{
     fs::File,
@@ -22,9 +24,10 @@ const APP: &str = "1587744280124850198";
 
 /// Tests talk to a stand-in, never to the real Discord.
 const DOOR: &str = if cfg!(test) { "lyric-status-test" } else { "discord-ipc" };
-/// Discord takes this many changes in this many seconds.
-const MOST: usize = 5;
-const SPAN: f64 = 20.2;
+/// Lines go out this many seconds early, as Discord takes a moment to show them.
+const LEAD: f64 = 0.3;
+/// How long the last song may stay while the lyrics of the next are looked for.
+const LINGER: Duration = Duration::from_millis(1200);
 /// How long to leave a closed Discord alone.
 const REST: f64 = 10.;
 
@@ -42,14 +45,85 @@ pub struct Said {
     /// When the song began and ends, in milliseconds since 1970. 0 while paused.
     pub from: i64,
     pub to: Option<i64>,
+    /// Everything to show during the song, if it is playing and has lyrics. `line` then
+    /// follows from these.
+    pub cues: Vec<Cue>,
+    /// Stands before each of them, except where there are no words.
+    pub head: String,
+    /// When the song began at the speed it has, in milliseconds since 1970.
+    pub zero: f64,
+    pub rate: f64,
     /// When the next line comes.
     pub until: Option<Instant>,
 }
 
 impl Said {
-    /// True when Discord would show the same thing.
-    fn same(&self, o: &Said) -> bool {
-        (&self.line, &self.title, &self.artist, &self.album, &self.art) == (&o.line, &o.title, &o.artist, &o.album, &o.art) && (self.from - o.from).abs() < 2000
+    /// True when Discord would show the same thing, apart from the line. With lyrics, a
+    /// new page behind the cover can wait for the next one.
+    fn alike(&self, o: &Said) -> bool {
+        let page = self.lyric || self.art.page == o.art.page;
+        (&self.album, &self.art.cover) == (&o.album, &o.art.cover) && page && self.goes_on(o)
+    }
+    /// Whether it is the same song with the same lyrics, and nobody has jumped in it.
+    fn goes_on(&self, o: &Said) -> bool {
+        (&self.title, &self.artist, &self.cues) == (&o.title, &o.artist, &o.cues) && (self.from - o.from).abs() < 2000
+    }
+    /// When a cue comes, in seconds from now.
+    fn comes(&self, c: &Cue, unix: f64) -> f64 {
+        (self.zero + c.at / self.rate.max(0.05) - unix) / 1000. - LEAD
+    }
+}
+
+/// What went to Discord, and what has to go next. Times are in seconds on the thread's
+/// clock, and `unix` is the same moment in milliseconds since 1970.
+#[derive(Default)]
+struct Track {
+    /// What Discord shows now, as far as we know.
+    shown: Option<Said>,
+    /// How many of its cues have been shown.
+    told: usize,
+    /// When something was sent.
+    sent: Vec<f64>,
+}
+
+impl Track {
+    /// When `want` needs a change. None while everything it has is on show.
+    fn next(&self, want: &Said, now: f64, unix: f64) -> Option<f64> {
+        let Some(shown) = self.shown.as_ref().filter(|s| want.alike(s)) else { return Some(now) };
+        if want.cues.is_empty() {
+            return (want.line != shown.line).then_some(now);
+        }
+        want.cues.get(self.told).map(|c| now + want.comes(c, unix))
+    }
+
+    /// The change to make now, and how many cues will have been shown with it.
+    fn compose(&self, want: &Said, now: f64, unix: f64) -> (Said, usize) {
+        let mut s = want.clone();
+        if s.cues.is_empty() {
+            return (s, 0);
+        }
+        let on = want.cues.partition_point(|c| want.comes(c, unix) <= 0.001).max(1) - 1;
+        let before = self.shown.as_ref().filter(|b| want.goes_on(b));
+        let told = match before {
+            // Only the cover or the like is new.
+            Some(b) if on < self.told => {
+                s.line = b.line.clone();
+                self.told
+            }
+            _ => {
+                // Lines that could not go out in time are made up for.
+                let first = if before.is_some() { self.told } else { on };
+                let long = plan::text(&want.cues[first..=on]).0.encode_utf16().count();
+                let end = want.to.map(|t| now + (t as f64 - unix) / 1000.);
+                let more = plan::join(&self.sent, now, long, &want.cues[on + 1..], |c| now + want.comes(c, unix), end);
+                let (line, n) = plan::text(&want.cues[first..=on + more]);
+                s.line = if line.starts_with(lrc::BREAK) { line } else { format!("{}{line}", s.head) };
+                first + n
+            }
+        };
+        let left = want.cues.get(told).map(|c| want.comes(c, unix)).or(want.to.map(|t| (t as f64 - unix) / 1000.));
+        s.until = left.map(|l| Instant::now() + Duration::from_secs_f64(l.clamp(0., 3600.)));
+        (s, told)
     }
 }
 
@@ -77,6 +151,8 @@ pub enum State {
 struct Desk {
     way: Way,
     want: Option<Said>,
+    /// Nothing is taken down before this.
+    linger: Option<Instant>,
     /// Counts the times the way or the token changed.
     turn: u32,
     /// Someone is looking at the state, so it should be up to date.
@@ -86,12 +162,20 @@ struct Desk {
     done: bool,
 }
 
-static DESK: Mutex<Desk> = Mutex::new(Desk { way: Way::Off, want: None, turn: 0, look: false, quit: false, done: false });
+static DESK: Mutex<Desk> = Mutex::new(Desk { way: Way::Off, want: None, linger: None, turn: 0, look: false, quit: false, done: false });
 static BELL: Condvar = Condvar::new();
 
-/// Shows a line, or nothing.
-pub fn show(want: Option<Said>) {
-    DESK.lock().unwrap().want = want;
+/// Shows a song, or nothing. If there may be something again `soon`, what is up stays
+/// for a moment, because taking it down would use up one of the changes.
+pub fn show(want: Option<Said>, soon: bool) {
+    let mut d = DESK.lock().unwrap();
+    d.linger = match d.linger {
+        _ if !soon || want.is_some() => None,
+        Some(t) => Some(t),
+        None => Some(Instant::now() + LINGER),
+    };
+    d.want = want;
+    drop(d);
     BELL.notify_all();
 }
 
@@ -122,7 +206,7 @@ pub fn start(tell: impl Fn(State) + Send + 'static) {
     std::thread::spawn(move || {
         let born = Instant::now();
         let now = || born.elapsed().as_secs_f64();
-        let mut w = Worker { link: Link::None, shown: None, sent: vec![], hold: 0., state: State::Idle, fine: State::Idle };
+        let mut w = Worker { link: Link::None, track: Track::default(), hold: 0., state: State::Idle, fine: State::Idle };
         let (mut turn, mut way) = (0, Way::Off);
         loop {
             let mut d = DESK.lock().unwrap();
@@ -131,23 +215,22 @@ pub fn start(tell: impl Fn(State) + Send + 'static) {
                 if d.quit || d.turn != turn || look {
                     break d.want.clone();
                 }
-                let same = match (&d.want, &w.shown) {
-                    (None, None) => true,
-                    (Some(a), Some(b)) => a.same(b),
-                    _ => false,
+                let t = now();
+                let next = match &d.want {
+                    _ if way == Way::Off => None,
+                    Some(s) => w.track.next(s, t, unix_ms() as f64),
+                    None => w.track.shown.as_ref().map(|_| d.linger.map_or(t, |l| l.saturating_duration_since(born).as_secs_f64())),
                 };
-                if same || way == Way::Off {
+                let Some(next) = next else {
                     d = BELL.wait(d).unwrap();
                     continue;
-                }
-                let t = now();
-                let ends = d.want.as_ref().and_then(|s| s.until).map(|u| u.saturating_duration_since(born).as_secs_f64());
-                let due = due(&w.sent, w.hold, ends, t);
-                if due <= t {
+                };
+                let at = next.max(plan::due(&w.track.sent, w.hold, t));
+                if at <= t {
                     break d.want.clone();
                 }
                 // At most an hour, which also covers "not until something changes".
-                d = BELL.wait_timeout(d, Duration::from_secs_f64((due - t).min(3600.))).unwrap().0;
+                d = BELL.wait_timeout(d, Duration::from_secs_f64((at - t).min(3600.))).unwrap().0;
             };
             let (quit, new) = (d.quit, d.turn != turn);
             (turn, way) = (d.turn, d.way);
@@ -166,30 +249,10 @@ pub fn start(tell: impl Fn(State) + Send + 'static) {
             } else {
                 w.put(way, want, now());
             }
-            w.sent.retain(|s| *s > now() - 60.);
+            w.track.sent.retain(|s| *s > now() - 60.);
             tell(w.state.clone());
         }
     });
-}
-
-/// When the next change may go out, in seconds on the thread's clock.
-fn due(sent: &[f64], hold: f64, ends: Option<f64>, now: f64) -> f64 {
-    let recent: Vec<f64> = sent.iter().copied().filter(|t| *t > now - SPAN).collect();
-    let free = match recent[..] {
-        [] => 0.,
-        [one] => one + 1.,
-        [first, .., last] if recent.len() < MOST => {
-            // Spreads what is left evenly, so fast songs never stall for long.
-            last + ((first + SPAN - last) / (MOST + 1 - recent.len()) as f64).max(1.)
-        }
-        _ => recent[recent.len() - MOST] + SPAN,
-    };
-    let t = free.max(hold).max(now);
-    match ends {
-        // Not worth showing for a blink; the next line is almost here.
-        Some(e) if t > now && e > t && e - t < 0.8 => e,
-        _ => t,
-    }
 }
 
 enum Link {
@@ -211,9 +274,7 @@ enum Trouble {
 
 struct Worker {
     link: Link,
-    /// What Discord shows now, as far as we know.
-    shown: Option<Said>,
-    sent: Vec<f64>,
+    track: Track,
     /// Nothing goes out before this.
     hold: f64,
     state: State,
@@ -229,7 +290,7 @@ impl Worker {
 
     /// Takes down whatever is up and hangs up.
     fn leave(&mut self) {
-        if self.shown.take().is_some() {
+        if self.track.shown.take().is_some() {
             let _ = self.link.send(None);
         }
         self.link = Link::None;
@@ -251,7 +312,7 @@ impl Worker {
                 self.fine = self.state.clone();
                 // Left over from a crash: counts as shown, so it gets cleaned up.
                 if way == Way::Status && !config::get().before.is_empty() {
-                    self.shown = Some(Said::default());
+                    self.track.shown = Some(Said::default());
                 }
             }
             Err(t) => self.fail(way, t, now),
@@ -267,12 +328,12 @@ impl Worker {
                 self.state = if way == Way::Activity { State::Closed } else { State::Offline };
                 if way == Way::Activity {
                     // It went away together with Discord.
-                    self.shown = None;
+                    self.track.shown = None;
                 }
             }
             Trouble::Skip(code) => self.state = State::Refused(code),
             Trouble::Final(s) => {
-                (self.link, self.shown) = (Link::None, None);
+                (self.link, self.track.shown) = (Link::None, None);
                 self.hold = f64::INFINITY;
                 self.state = s;
             }
@@ -286,21 +347,25 @@ impl Worker {
                 return;
             }
         }
-        self.sent.push(now);
-        if self.shown.is_none() {
+        let (want, told) = match want.map(|s| self.track.compose(&s, now, unix_ms() as f64)) {
+            Some((s, n)) => (Some(s), n),
+            None => (None, 0),
+        };
+        self.track.sent.push(now);
+        if self.track.shown.is_none() {
             if let Err(t) = self.link.prepare() {
                 return self.fail(way, t, now);
             }
         }
         match self.link.send(want.as_ref()) {
             Ok(rest) => {
-                self.shown = want;
+                (self.track.shown, self.track.told) = (want, told);
                 self.hold = now + rest;
                 self.state = self.fine.clone();
             }
             Err(t @ Trouble::Skip(_)) => {
                 // The next line may be fine, but this one would not be.
-                self.shown = want;
+                (self.track.shown, self.track.told) = (want, told);
                 self.fail(way, t, now);
             }
             Err(t) => self.fail(way, t, now),
@@ -571,7 +636,7 @@ mod tests {
         let said = |l: &str| Some(Said { line: l.into(), lyric: true, title: "Lanterns".into(), artist: "Nora".into(), from: 1000, ..Default::default() });
         // Discord is not there yet.
         use_way(Way::Activity);
-        show(said("one"));
+        show(said("one"), false);
         assert_eq!(states.recv_timeout(Duration::from_secs(6)), Ok(State::Closed));
         stand_in(tx);
         look();
@@ -579,9 +644,9 @@ mod tests {
         assert_eq!(line(&next()).as_deref(), Some("one"));
         assert!(states.iter().take(3).any(|s| s == State::On("nora".into())));
         // Said twice, sent once. What is outdated by the time it may go out is skipped.
-        show(said("one"));
-        show(said("two"));
-        show(said("three"));
+        show(said("one"), false);
+        show(said("two"), false);
+        show(said("three"), false);
         assert_eq!(line(&next()).as_deref(), Some("three"));
         // Turning it off takes the line down.
         use_way(Way::Off);
@@ -590,37 +655,117 @@ mod tests {
         quit();
     }
 
-    /// Sends a line every `every` seconds and returns when each really went out.
-    fn play(every: f64, secs: f64) -> Vec<f64> {
-        let (mut sent, mut t, mut shown): (Vec<f64>, f64, i64) = (vec![], 0., -1);
+    /// Plays a song without waiting for it: when each change went out and what it said.
+    fn play(cues: Vec<Cue>, secs: f64, mut change: impl FnMut(&mut Said, f64)) -> Vec<(f64, String)> {
+        let mut want = Said { lyric: true, title: "Lanterns".into(), from: 1, to: Some((secs * 1000.) as i64), cues, rate: 1., ..Default::default() };
+        let (mut track, mut out, mut t) = (Track::default(), vec![], 0.);
         while t < secs {
-            let line = (t / every) as i64;
-            if line != shown && due(&sent, 0., Some((line + 1) as f64 * every), t) <= t {
-                sent.push(t);
-                shown = line;
+            change(&mut want, t);
+            if track.next(&want, t, t * 1000.).is_some_and(|n| n.max(plan::due(&track.sent, 0., t)) <= t) {
+                let (s, told) = track.compose(&want, t, t * 1000.);
+                out.push((t, s.line.clone()));
+                track.sent.push(t);
+                (track.shown, track.told) = (Some(s), told);
             }
-            t += 0.05;
+            t += 0.01;
         }
-        sent
+        out
+    }
+
+    fn song(times: impl Iterator<Item = f64>) -> Vec<Cue> {
+        times.enumerate().map(|(i, t)| Cue { at: t * 1000., text: format!("<{i}>"), part: false }).collect()
+    }
+
+    /// Checks that every line was there, in order and on time, within Discord's limits.
+    fn check(cues: &[Cue], out: &[(f64, String)], late: f64) {
+        for w in out.windows(plan::MOST + 1) {
+            assert!(w[plan::MOST].0 - w[0].0 >= 20., "too many: {w:?}");
+        }
+        let mut from = 0;
+        for c in cues {
+            let Some(i) = (from..out.len()).find(|i| out[*i].1.contains(&c.text)) else { panic!("{} is missing", c.text) };
+            assert!(out[i].0 <= c.at / 1000. + late, "{} is late: {} for {}", c.text, out[i].0, c.at / 1000.);
+            from = i;
+        }
     }
 
     #[test]
-    fn never_more_than_discord_allows() {
-        for every in [0.3, 1., 1.7, 2.5, 4., 5.] {
-            let sent = play(every, 240.);
-            for w in sent.windows(MOST + 1) {
-                assert!(w[MOST] - w[0] >= 20., "{every}: {w:?}");
-            }
-            let gap = sent.windows(2).map(|w| w[1] - w[0]).fold(0., f64::max);
-            assert!(gap < 9., "{every}: nothing for {gap:.1} s");
+    fn no_line_is_skipped_or_late() {
+        for every in [0.4, 0.8, 1., 1.3, 1.7, 2., 2.5, 3., 3.7, 4., 5., 9.] {
+            let c = song((0..(200. / every) as usize).map(|i| i as f64 * every));
+            check(&c, &play(c.clone(), 220., |_, _| {}), 0.02);
+        }
+        // Every kind of rhythm, with rests and rushes in between.
+        let mut seed = 7u32;
+        for _ in 0..60 {
+            let mut t = 0.;
+            let c = song((0..60).map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let x = (seed >> 16) as f64 / 65536.;
+                t += if x < 0.1 { 12. * x * 10. } else { 0.5 + x * x * 5. };
+                t
+            }).collect::<Vec<_>>().into_iter());
+            check(&c, &play(c.clone(), t + 30., |_, _| {}), 0.02);
         }
     }
 
     #[test]
-    fn slow_songs_show_every_line_at_once() {
-        assert_eq!(play(5., 200.).len(), 40);
-        assert_eq!(due(&[], 0., None, 7.), 7.);
-        assert_eq!(due(&[1.], 30., None, 7.), 30., "waits when told to");
+    fn lines_only_share_when_they_have_to() {
+        let c = song((0..40).map(|i| i as f64 * 4.1));
+        assert_eq!(play(c, 170., |_, _| {}).len(), 40);
+        let c = song((0..60).map(|i| i as f64 * 3.));
+        let out = play(c, 190., |_, _| {});
+        assert!(out.iter().all(|o| o.1.matches('<').count() <= 2) && out.len() > 40, "{out:?}");
+    }
+
+    #[test]
+    fn a_cover_costs_no_line() {
+        let c = song((0..100).map(|i| i as f64 * 1.9));
+        let out = play(c.clone(), 200., |s, t| if t > 0.7 { s.art.cover = "https://a.test/c.jpg".into() });
+        check(&c, &out, 5.);
+        assert!((0.7..0.75).contains(&out[1].0) && out[1].1 == out[0].1, "{:?}", &out[..3]);
+    }
+
+    #[test]
+    fn jumping_leaves_the_lines_between_out() {
+        let c = song((0..100).map(|i| i as f64 * 8.));
+        let out = play(c, 60., |s, t| if t > 11. { (s.from, s.zero) = (-100_000, -100_000.) });
+        let at = out.iter().position(|o| o.0 > 11.).unwrap();
+        assert!(out[at].0 < 11.05 && out[at].1 == "<13>", "{out:?}");
+        assert!(out.iter().all(|o| !o.1.contains("<12>")));
+    }
+
+    /// How the songs saved on this PC would go. `cargo test my_songs -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn my_songs() {
+        let d = std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap()).join("LyricStatus/lyrics");
+        for f in std::fs::read_dir(d).unwrap().flatten() {
+            let mut lines = lrc::kept(&String::from_utf8_lossy(&std::fs::read(f.path()).unwrap()));
+            if lines.is_empty() || lines.iter().any(|l| l.at == lrc::LATER) {
+                continue;
+            }
+            let end = lines.last().unwrap().at as f64 / 1000. + 10.;
+            crate::words::guess(&mut lines, (end * 1000.) as u32);
+            for by_word in [false, true] {
+                let mut c = plan::cues(&lines, by_word, lrc::BREAK);
+                // Numbers instead of words, so that repeated lines can be told apart.
+                c.iter_mut().zip(0..).filter(|c| c.0.text != lrc::BREAK).for_each(|(c, i)| c.text = format!("<{i}>{}", "x".repeat(c.text.encode_utf16().count().saturating_sub(4))));
+                let out = play(c.clone(), end, |_, _| {});
+                let words: Vec<Cue> = c.into_iter().filter(|c| c.text != lrc::BREAK).collect();
+                check(&words, &out, 0.05);
+                let shared = out.iter().filter(|o| o.1.matches('<').count() > 1).count();
+                let early = words.iter().map(|c| c.at / 1000. - out.iter().find(|o| o.1.contains(&c.text)).unwrap().0).fold(0., f64::max);
+                println!("SONG at most {early:.1} s early, by word {by_word}: {} lines or pieces in {} changes, {shared} shared, most {}", words.len(), out.len(), out.iter().map(|o| o.1.matches('<').count()).max().unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_alone_waits_for_the_next_line() {
+        let s = |cover: &str, page: &str| Said { line: "one".into(), lyric: true, title: "Lanterns".into(), art: Art { cover: cover.into(), page: page.into() }, ..Default::default() };
+        assert!(s("c", "a").alike(&s("c", "b")) && !s("c", "a").alike(&s("", "a")));
+        assert!(!Said { lyric: false, ..s("c", "a") }.alike(&s("c", "b")), "no lines will follow");
     }
 
     #[test]
@@ -644,7 +789,7 @@ mod tests {
     fn activities_are_valid() {
         let s = Said {
             line: "He said \"go\"\\".into(), lyric: true, title: "T".into(), artist: "Nora".into(), album: "Harbour".into(),
-            art: Art { cover: "https://a.test/c.jpg".into(), page: "https://a.test/song".into() }, from: 1000, to: Some(5000), until: None,
+            art: Art { cover: "https://a.test/c.jpg".into(), page: "https://a.test/song".into() }, from: 1000, to: Some(5000), ..Default::default()
         };
         let j = Json::parse(&activity(&s)).unwrap();
         assert_eq!((j.str("state"), j.num("status_display_type")), (Some("He said \"go\"\\"), Some(1.)));
