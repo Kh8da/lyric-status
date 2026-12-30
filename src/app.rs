@@ -362,6 +362,7 @@ fn with_cues(mut s: Said, n: &Now, c: &config::Config) -> Said {
     if s.lyric && n.clock.playing {
         let intro = format!("{} {}", lrc::BREAK, if c.status { &s.title } else { &s.artist });
         s.cues = plan::cues(&n.lines, c.words, intro.trim_end());
+        s.rows = if c.status { 1 } else { 2 };
         s.rate = n.clock.rate();
         s.zero = unix_ms() - position(n) / s.rate;
         s.head = if c.status && c.title { format!("{} · ", s.title) } else { String::new() };

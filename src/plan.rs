@@ -9,7 +9,7 @@ pub const MOST: usize = 5;
 pub const SPAN: f64 = 20.2;
 /// Never two changes closer together than this. Nobody could read the first.
 pub const GAP: f64 = 0.6;
-/// Room for lines that share a change, in the units Discord counts in.
+/// Room for lines that share a row, in the units Discord counts in.
 const ROOM: usize = 120;
 /// How far ahead to look.
 const AHEAD: f64 = 45.;
@@ -53,26 +53,31 @@ pub fn cues(lines: &[Line], by_word: bool, intro: &str) -> Vec<Cue> {
     all
 }
 
-/// Puts cues into one text, and says how many of them fit. The first always does.
-pub fn text(cues: &[Cue]) -> (String, usize) {
-    let (mut s, mut n) = (String::new(), 0);
+/// Gives every line a row of its own, and says how many of the cues fit. The first
+/// always does. Only when the rows run out do lines stand next to each other.
+pub fn rows(cues: &[Cue], most: usize) -> (Vec<String>, usize) {
+    let (mut rows, mut n): (Vec<String>, usize) = (vec![], 0);
     for c in cues {
         if !c.quiet() {
-            if !s.is_empty() && s.encode_utf16().count() + c.long() > ROOM {
-                break;
+            let full = rows.len() == most.max(1);
+            match rows.last_mut() {
+                Some(r) if c.part || full => {
+                    if r.encode_utf16().count() + c.long() > ROOM {
+                        break;
+                    }
+                    r.push_str(if c.part { " " } else { " | " });
+                    r.push_str(&c.text);
+                }
+                _ => rows.push(c.text.clone()),
             }
-            if !s.is_empty() {
-                s.push_str(if c.part { " " } else { " / " });
-            }
-            s.push_str(&c.text);
         }
         n += 1;
     }
     // Only notes: the last one is it.
-    if s.is_empty() {
-        s = cues.last().map_or(String::new(), |c| c.text.clone());
+    if rows.is_empty() {
+        rows.extend(cues.last().map(|c| c.text.clone()));
     }
-    (s, n)
+    (rows, n)
 }
 
 /// When another change may go out, in seconds.
@@ -91,7 +96,8 @@ pub fn due(sent: &[f64], hold: f64, now: f64) -> f64 {
 struct Way {
     /// When the last changes are, the newest one at the end.
     at: Vec<f64>,
-    /// How much the newest one holds.
+    /// How many rows of the newest one are taken, and how long the last of them is.
+    rows: usize,
     long: usize,
     /// How many cues went out with the change made now.
     holds: usize,
@@ -108,26 +114,49 @@ impl Way {
         let full = if n >= MOST { self.at[n - MOST] + SPAN } else { 0. };
         full.max(self.at[n - 1] + GAP)
     }
-    fn change(&mut self, at: f64, long: usize) {
+    /// Adds a cue to the newest change, which has `most` rows.
+    fn hold(&mut self, c: &Cue, most: usize) {
+        if c.quiet() {
+            return;
+        }
+        if self.rows == 0 || !c.part && self.rows < most {
+            (self.rows, self.long) = (self.rows + 1, c.long());
+            return;
+        }
+        self.long += c.long();
+        if !c.part {
+            self.cost += CROWDED;
+        }
+        if self.long > ROOM {
+            self.cost += 10_000.;
+        }
+    }
+    fn change(&mut self, at: f64) {
         self.at.push(at);
         if self.at.len() > MOST {
             self.at.remove(0);
         }
-        (self.long, self.first) = (long, false);
+        (self.rows, self.long, self.first) = (0, 0, false);
     }
 }
 
+/// What it costs when two lines have to stand in the same row, as much as showing one
+/// this many seconds early, squared.
+const CROWDED: f64 = 60.;
 /// How many ways are followed at the same time.
 const WAYS: usize = 160;
 
 /// How many of the `coming` cues have to go out with a change made `now`, so that every
-/// later one can be on time. `at` gives their times, `long` is how much the change
-/// holds already, and `end` is when the next song will need changes of its own.
-pub fn join(sent: &[f64], now: f64, long: usize, coming: &[Cue], at: impl Fn(&Cue) -> f64, end: Option<f64>) -> usize {
+/// later one can be on time. `at` gives their times, `held` are the ones the change has to
+/// hold anyway, `most` is how many rows there are, and `end` is when the next song will
+/// need changes of its own.
+pub fn join(sent: &[f64], now: f64, held: &[Cue], most: usize, coming: &[Cue], at: impl Fn(&Cue) -> f64, end: Option<f64>) -> usize {
     let mut start: Vec<f64> = sent.iter().copied().filter(|t| *t > now - SPAN).collect();
     start.push(now);
     start.drain(..start.len().saturating_sub(MOST));
-    let mut ways = vec![Way { at: start, long, holds: 0, first: true, cost: 0. }];
+    let mut way = Way { at: start, rows: 0, long: 0, holds: 0, first: true, cost: 0. };
+    held.iter().for_each(|c| way.hold(c, most));
+    let mut ways = vec![way];
     let end = end.filter(|e| (now..now + AHEAD).contains(e));
     for c in coming {
         let t = at(c);
@@ -138,16 +167,14 @@ pub fn join(sent: &[f64], now: f64, long: usize, coming: &[Cue], at: impl Fn(&Cu
         for mut w in ways {
             if t >= w.free() {
                 let mut own = w.clone();
-                own.change(t, c.long());
+                own.change(t);
+                own.hold(c, most);
                 more.push(own);
             }
             // Notes and pieces of a line mind less.
             let much = if c.quiet() { 0.1 } else if c.part { 0.4 } else { 1. };
             w.cost += (t - w.at[w.at.len() - 1]).powi(2) * much;
-            if !c.quiet() && w.long + c.long() > ROOM {
-                w.cost += 10_000.;
-            }
-            w.long += c.long();
+            w.hold(c, most);
             w.holds += w.first as usize;
             more.push(w);
         }
@@ -172,24 +199,29 @@ mod tests {
         let l = lrc::synced("[00:10]one\n[00:12]two\n[00:14]two\n[00:16]\n[00:20]three");
         let c = cues(&l, false, "♪ Nora");
         assert_eq!(c.iter().map(|c| (c.at, c.text.as_str())).collect::<Vec<_>>(), [(0., "♪ Nora"), (10e3, "one"), (12e3, "two"), (16e3, "♪"), (20e3, "three")]);
-        assert_eq!(text(&c[1..3]), ("one / two".into(), 2));
-        assert_eq!(text(&c[..2]), ("one".into(), 2), "a note gives way");
-        assert_eq!(text(&c[3..4]), ("♪".into(), 1));
+        let of = |c: &[Cue], most| { let (r, n) = rows(c, most); (r.join("\n"), n) };
+        assert_eq!(of(&c[1..3], 2), ("one\ntwo".into(), 2));
+        assert_eq!(of(&c[1..3], 1), ("one | two".into(), 2));
+        assert_eq!(of(&c[1..], 2), ("one\ntwo | three".into(), 4));
+        assert_eq!(of(&c[..2], 2), ("one".into(), 2), "a note gives way");
+        assert_eq!(of(&c[3..4], 2), ("♪".into(), 1));
+        let piece = |t: &str, part| Cue { at: 0., text: t.into(), part };
+        assert_eq!(of(&[piece("a", false), piece("b", true), piece("c", false)], 2), ("a b\nc".into(), 3));
         // What does not fit is left for the next change instead of being cut off.
         let long: Vec<Cue> = (0..4).map(|i| Cue { at: i as f64, text: "x".repeat(50), part: false }).collect();
-        assert_eq!(text(&long).1, 2);
-        assert_eq!(text(&[Cue { at: 0., text: "x".repeat(300), part: false }]).1, 1);
+        assert_eq!((rows(&long, 1).1, rows(&long, 2).1), (2, 3));
+        assert_eq!(rows(&[Cue { at: 0., text: "x".repeat(300), part: false }], 2).1, 1);
     }
 
     #[test]
     fn slow_lines_are_left_alone() {
         let c: Vec<Cue> = (1..9).map(|i| Cue { at: i as f64 * 4100., text: "line".into(), part: false }).collect();
-        assert_eq!(join(&[], 0., 7, &c, |c| c.at / 1000., None), 0);
+        assert_eq!(join(&[], 0., &[], 2, &c, |c| c.at / 1000., None), 0);
         // Five quick ones are fine after a rest.
         let quick: Vec<Cue> = (1..5).map(|i| Cue { at: i as f64 * 1000., text: "line".into(), part: false }).collect();
-        assert_eq!(join(&[], 0., 7, &quick, |c| c.at / 1000., None), 0);
+        assert_eq!(join(&[], 0., &[], 2, &quick, |c| c.at / 1000., None), 0);
         // But not when some were used up just before.
-        assert!(join(&[-3., -2., -1.], 0., 7, &quick, |c| c.at / 1000., None) > 0);
+        assert!(join(&[-3., -2., -1.], 0., &[], 2, &quick, |c| c.at / 1000., None) > 0);
     }
 
     #[test]

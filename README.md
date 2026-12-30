@@ -155,7 +155,7 @@ No, only on Windows.
 
 **Custom status** puts the line in your own status text and needs your Discord token. Discord's rules forbid this kind of automation, and it can get your account banned. It's off unless you turn it on. When you pause the song or quit the app, your old status comes back.
 
-Discord only takes five changes every 20 seconds. When lines come faster than that, the app puts two or more next to each other, like `first line / second line`, so none is left out. The limit is also why Discord can't follow single words. With **Word by word** on, it gets long, slow lines in pieces instead.
+Discord only takes five changes every 20 seconds. When lines come faster than that, the second one goes in the row below, where the album usually is, so none is left out. The limit is also why Discord can't follow single words. With **Word by word** on, it gets long, slow lines in pieces instead.
 
 Songs without lyrics, or whose lyrics have no times, stay off your profile. Turn on **Show songs without lyrics** in the settings if you want them there anyway. Videos and web pages that don't name an artist still stay off.
 

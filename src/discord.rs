@@ -35,6 +35,8 @@ const REST: f64 = 10.;
 #[derive(Clone, Debug, Default)]
 pub struct Said {
     pub line: String,
+    /// The line after it, when both have to share a change. It stands in the album's row.
+    pub under: String,
     /// False when `line` only names the song.
     pub lyric: bool,
     pub title: String,
@@ -48,6 +50,8 @@ pub struct Said {
     /// Everything to show during the song, if it is playing and has lyrics. `line` then
     /// follows from these.
     pub cues: Vec<Cue>,
+    /// How many rows there are for them.
+    pub rows: usize,
     /// Stands before each of them, except where there are no words.
     pub head: String,
     /// When the song began at the speed it has, in milliseconds since 1970.
@@ -107,16 +111,18 @@ impl Track {
         let told = match before {
             // Only the cover or the like is new.
             Some(b) if on < self.told => {
-                s.line = b.line.clone();
+                (s.line, s.under) = (b.line.clone(), b.under.clone());
                 self.told
             }
             _ => {
                 // Lines that could not go out in time are made up for.
                 let first = if before.is_some() { self.told } else { on };
-                let long = plan::text(&want.cues[first..=on]).0.encode_utf16().count();
                 let end = want.to.map(|t| now + (t as f64 - unix) / 1000.);
-                let more = plan::join(&self.sent, now, long, &want.cues[on + 1..], |c| now + want.comes(c, unix), end);
-                let (line, n) = plan::text(&want.cues[first..=on + more]);
+                let more = plan::join(&self.sent, now, &want.cues[first..=on], want.rows, &want.cues[on + 1..], |c| now + want.comes(c, unix), end);
+                let (rows, n) = plan::rows(&want.cues[first..=on + more], want.rows);
+                let mut rows = rows.into_iter();
+                let line = rows.next().unwrap_or_default();
+                s.under = rows.next().unwrap_or_default();
                 s.line = if line.starts_with(lrc::BREAK) { line } else { format!("{}{line}", s.head) };
                 first + n
             }
@@ -410,7 +416,7 @@ fn cut(s: &str, room: usize) -> String {
     if rtl { lrc::from_left(&text) } else { text }
 }
 
-/// The card on the profile: the song, the line under it, then the album.
+/// The card on the profile: the song, the line under it, then the album or another line.
 fn activity(s: &Said) -> String {
     let end = s.to.map_or(String::new(), |t| format!(",\"end\":{t}"));
     let times = if s.from == 0 { String::new() } else { format!(",\"timestamps\":{{\"start\":{}{end}}}", s.from) };
@@ -423,7 +429,7 @@ fn activity(s: &Said) -> String {
             assets.push(format!("\"large_url\":{}", quote(&s.art.page)));
         }
     }
-    let third = if s.album.is_empty() && s.lyric { &s.artist } else { &s.album };
+    let third = if !s.under.is_empty() { &s.under } else if s.album.is_empty() && s.lyric { &s.artist } else { &s.album };
     if !third.is_empty() {
         assets.push(format!("\"large_text\":{}", quote(&fit(third))));
     }
@@ -657,13 +663,13 @@ mod tests {
 
     /// Plays a song without waiting for it: when each change went out and what it said.
     fn play(cues: Vec<Cue>, secs: f64, mut change: impl FnMut(&mut Said, f64)) -> Vec<(f64, String)> {
-        let mut want = Said { lyric: true, title: "Lanterns".into(), from: 1, to: Some((secs * 1000.) as i64), cues, rate: 1., ..Default::default() };
+        let mut want = Said { lyric: true, title: "Lanterns".into(), from: 1, to: Some((secs * 1000.) as i64), cues, rows: 2, rate: 1., ..Default::default() };
         let (mut track, mut out, mut t) = (Track::default(), vec![], 0.);
         while t < secs {
             change(&mut want, t);
             if track.next(&want, t, t * 1000.).is_some_and(|n| n.max(plan::due(&track.sent, 0., t)) <= t) {
                 let (s, told) = track.compose(&want, t, t * 1000.);
-                out.push((t, s.line.clone()));
+                out.push((t, format!("{}\n{}", s.line, s.under).trim_end().into()));
                 track.sent.push(t);
                 (track.shown, track.told) = (Some(s), told);
             }
@@ -756,7 +762,7 @@ mod tests {
                 check(&words, &out, 0.05);
                 let shared = out.iter().filter(|o| o.1.matches('<').count() > 1).count();
                 let early = words.iter().map(|c| c.at / 1000. - out.iter().find(|o| o.1.contains(&c.text)).unwrap().0).fold(0., f64::max);
-                println!("SONG at most {early:.1} s early, by word {by_word}: {} lines or pieces in {} changes, {shared} shared, most {}", words.len(), out.len(), out.iter().map(|o| o.1.matches('<').count()).max().unwrap());
+                println!("SONG at most {early:.1} s early, by word {by_word}: {} lines or pieces in {} changes, {shared} shared, {} times in one row", words.len(), out.len(), out.iter().map(|o| o.1.matches(" | ").count()).sum::<usize>());
             }
         }
     }
@@ -800,6 +806,8 @@ mod tests {
         assert_eq!(j.get("buttons").unwrap().list()[0].str("url"), Some(setup::SITE));
         let paused = Json::parse(&activity(&Said { to: None, from: 0, album: String::new(), ..s.clone() })).unwrap();
         assert_eq!((paused.get("timestamps"), of(&paused, "large_text").as_deref()), (None, Some("Nora")));
+        let two = Json::parse(&activity(&Said { under: "And gone".into(), ..s.clone() })).unwrap();
+        assert_eq!(of(&two, "large_text").as_deref(), Some("And gone"), "a line of its own");
         // Without lyrics, the artist takes their place.
         let bare = Json::parse(&activity(&Said { lyric: false, album: String::new(), art: Art::default(), ..s })).unwrap();
         assert_eq!((bare.str("state"), bare.num("status_display_type"), of(&bare, "large_text").or(of(&bare, "large_url"))), (Some("Nora"), Some(2.), None));
