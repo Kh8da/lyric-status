@@ -1,5 +1,7 @@
 //! Picking the right lyrics out of what LRCLib has.
 
+use crate::{lrc::{self, Line}, words};
+
 /// What is playing, as the player describes it.
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Song {
@@ -18,6 +20,21 @@ pub struct Found {
     pub secs: f64,
     pub synced: Option<String>,
     pub plain: Option<String>,
+    /// LRCLib's own format, where it has a time for every word.
+    pub words: Option<String>,
+}
+
+impl Found {
+    /// The lyrics, with as much about their times as there is.
+    pub fn lines(&self) -> Vec<Line> {
+        let timed = self.words.as_deref().map(words::read).unwrap_or_default();
+        match (&self.synced, &self.plain) {
+            _ if !timed.is_empty() => timed,
+            (Some(s), _) => lrc::read(s),
+            (_, Some(p)) => lrc::plain(p),
+            _ => vec![],
+        }
+    }
 }
 
 /// Small letters, single spaces, no punctuation, and one spelling for the
@@ -149,7 +166,9 @@ pub fn score(song: &Song, f: &Found) -> (i32, bool) {
         // An artist spelled in another alphabet: the rest has to fit exactly.
         _ => within(5.),
     };
-    (title + artist + length + if f.synced.is_some() { 15 } else { 0 }, sure)
+    // Word times are worth having, but only from the very same recording.
+    let words = if f.words.is_some() && within(2.) { 4 } else { 0 };
+    (title + artist + length + words + if f.synced.is_some() { 15 } else { 0 }, sure)
 }
 
 /// Best first. Equal ones keep LRCLib's own order.
@@ -172,7 +191,7 @@ mod tests {
     }
     fn found(id: u64, title: &str, artist: &str, secs: f64, synced: bool) -> Found {
         let l = Some("[00:01.00]x".to_string());
-        Found { id, title: title.into(), artist: artist.into(), secs, synced: l.clone().filter(|_| synced), plain: l }
+        Found { id, title: title.into(), artist: artist.into(), secs, synced: l.clone().filter(|_| synced), plain: l, words: None }
     }
     fn pick(s: &Song, all: &[Found]) -> Option<u64> {
         best(s, all.to_vec()).map(|f| f.id)

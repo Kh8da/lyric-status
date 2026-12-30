@@ -14,7 +14,8 @@ use windows_sys::Win32::{Foundation::*, System::Threading::*, UI::WindowsAndMess
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const APPS: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\LyricStatus";
 pub const SITE: &str = "https://github.com/Kh8da/lyric-status";
-pub const HOMEPAGE: &str = "https://kh8da.com";
+pub const MAKER: &str = "https://github.com/Kh8da";
+pub const DONATE: &str = "https://bunq.me/pouvid?description=Donate";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const NAME: &str = "Lyric Status";
 const EXE: &str = "LyricStatus.exe";

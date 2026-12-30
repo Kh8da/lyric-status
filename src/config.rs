@@ -11,6 +11,10 @@ pub struct Config {
     pub clear_on_pause: bool,
     /// Put the song's title in front of every line.
     pub title: bool,
+    /// Show songs without lyrics too.
+    pub always: bool,
+    /// Light up the words one by one, exactly or by a good guess.
+    pub words: bool,
     /// Let the cover colour the window.
     pub tint: bool,
     /// The token, encrypted. Empty without one.
@@ -24,7 +28,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { on: true, status: false, clear_on_pause: true, title: false, tint: true, token: String::new(), before: String::new(), place: None }
+        Self { on: true, status: false, clear_on_pause: true, title: false, always: false, words: false, tint: true, token: String::new(), before: String::new(), place: None }
     }
 }
 
@@ -44,6 +48,8 @@ impl Config {
                 "status" => flag(&mut c.status),
                 "clear_on_pause" => flag(&mut c.clear_on_pause),
                 "title" => flag(&mut c.title),
+                "always" => flag(&mut c.always),
+                "words" => flag(&mut c.words),
                 "tint" => flag(&mut c.tint),
                 "token" => c.token = v.into(),
                 "before" => c.before = v.into(),
@@ -56,8 +62,8 @@ impl Config {
 
     pub fn text(&self) -> String {
         let mut s = format!(
-            "on={}\r\nstatus={}\r\nclear_on_pause={}\r\ntitle={}\r\ntint={}\r\ntoken={}\r\nbefore={}\r\n",
-            self.on as u8, self.status as u8, self.clear_on_pause as u8, self.title as u8, self.tint as u8, self.token, self.before
+            "on={}\r\nstatus={}\r\nclear_on_pause={}\r\ntitle={}\r\nalways={}\r\nwords={}\r\ntint={}\r\ntoken={}\r\nbefore={}\r\n",
+            self.on as u8, self.status as u8, self.clear_on_pause as u8, self.title as u8, self.always as u8, self.words as u8, self.tint as u8, self.token, self.before
         );
         if let Some((x, y)) = self.place {
             s += &format!("place={x},{y}\r\n");
@@ -109,7 +115,7 @@ mod tests {
 
     #[test]
     fn settings_survive_a_round_trip() {
-        let c = Config { on: false, status: true, clear_on_pause: false, title: true, tint: false, token: "00ff".into(), before: r#"{"text":"a = b"}"#.into(), place: Some((-900, 40)) };
+        let c = Config { on: false, status: true, clear_on_pause: false, title: true, always: true, words: true, tint: false, token: "00ff".into(), before: r#"{"text":"a = b"}"#.into(), place: Some((-900, 40)) };
         assert_eq!(Config::parse(&c.text()), c);
         assert_eq!(Config::parse(&Config::default().text()), Config::default());
     }

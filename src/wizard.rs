@@ -97,6 +97,8 @@ pub fn run(from: Option<PathBuf>) {
         present(h);
         card::reveal(h);
         win::run_messages();
+        // Not left to Windows, which would end the threads this needs first.
+        gfx::stop();
     }
 }
 

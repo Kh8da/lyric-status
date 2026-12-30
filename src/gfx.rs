@@ -240,6 +240,34 @@ pub fn mask(s: &str, size: f32, room: i32) -> Mask {
     Mask { w: img.w, h: img.h, px: img.px.iter().map(|p| (p >> 24) as u8).collect(), ink }
 }
 
+/// A stretch of a lyric line, in pixels from its top left corner.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Stretch {
+    pub l: f32,
+    pub t: f32,
+    pub r: f32,
+    pub b: f32,
+    pub rtl: bool,
+}
+
+/// Where the letters between each two of `places` stand, in a line laid out like
+/// the one `mask` draws. Places count in bytes.
+pub fn stretches(s: &str, size: f32, room: i32, places: &[usize]) -> Vec<Vec<Stretch>> {
+    let Ok(l) = tools(|t| t.layout(s, size * 2., true, room * 2, Set::Verse)) else { return vec![] };
+    let unit = |i: usize| s[..i].encode_utf16().count() as u32;
+    places.windows(2).map(|w| {
+        let (from, to) = (unit(w[0]), unit(w[1]));
+        let (mut v, mut n) = ([DWRITE_HIT_TEST_METRICS::default(); 12], 0);
+        if to > from {
+            let _ = unsafe { l.HitTestTextRange(from, to - from, 0., 0., Some(&mut v), &mut n) };
+        }
+        let one = |m: &DWRITE_HIT_TEST_METRICS| Stretch {
+            l: m.left / 2., t: m.top / 2., r: (m.left + m.width) / 2., b: (m.top + m.height) / 2., rtl: m.bidiLevel & 1 == 1,
+        };
+        v.iter().take(n as usize).filter(|m| m.width > 0.).map(one).collect()
+    }).collect()
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Align {
     Left,
@@ -250,6 +278,7 @@ pub enum Align {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Icon {
     Find, Sliders, Close, Back, Copy, Paste, Cut, All, Again, Power, Trash, Window, Music, Chat, Check,
+    Play, Pause, Next, Previous, Quiet, Low, Loud, Heart,
 }
 
 type Stroke = &'static [(f32, f32)];
@@ -302,6 +331,26 @@ impl Icon {
             ],
             Icon::Chat => &[&[(4., 5.), (20., 5.), (20., 16.), (12.5, 16.), (8., 20.), (8., 16.), (4., 16.), (4., 5.)]],
             Icon::Check => &[&[(5., 12.5), (10., 17.5), (19.5, 7.)]],
+            Icon::Heart => &[&[(12., 9.), (12.1, 8.4), (13., 6.9), (14.9, 5.7), (17.3, 5.7), (19.4, 7.2), (20.2, 9.5), (19.4, 12.1), (17.3, 14.4), (14.9, 16.5), (13., 18.4), (12., 20.), (11., 18.4), (9.1, 16.5), (6.7, 14.4), (4.6, 12.1), (3.8, 9.5), (4.6, 7.2), (6.7, 5.7), (9.1, 5.7), (11., 6.9), (11.9, 8.4), (12., 9.)]],
+            Icon::Quiet => &[&[(15.8, 9.5), (20.8, 14.5)], &[(20.8, 9.5), (15.8, 14.5)]],
+            Icon::Low => &[&[(15.4, 8.9), (16.5, 10.3), (16.9, 12.), (16.5, 13.7), (15.4, 15.1)]],
+            Icon::Loud => &[
+                &[(15.4, 8.9), (16.5, 10.3), (16.9, 12.), (16.5, 13.7), (15.4, 15.1)],
+                &[(18., 6.4), (19.8, 8.9), (20.5, 12.), (19.8, 15.1), (18., 17.6)],
+            ],
+            Icon::Play | Icon::Pause | Icon::Next | Icon::Previous => &[],
+        }
+    }
+    /// Filled shapes on the same grid, their corners rounded by this much.
+    fn solids(self) -> (&'static [Stroke], f32) {
+        const SPEAKER: Stroke = &[(3., 9.2), (6.6, 9.2), (12., 4.8), (12., 19.2), (6.6, 14.8), (3., 14.8)];
+        match self {
+            Icon::Play => (&[&[(7.2, 4.), (20.6, 12.), (7.2, 20.)]], 2.4),
+            Icon::Pause => (&[&[(6., 4.6), (10.3, 4.6), (10.3, 19.4), (6., 19.4)], &[(13.7, 4.6), (18., 4.6), (18., 19.4), (13.7, 19.4)]], 1.3),
+            Icon::Next => (&[&[(4.4, 5.), (16.4, 12.), (4.4, 19.)], &[(16.9, 5.6), (19.6, 5.6), (19.6, 18.4), (16.9, 18.4)]], 1.3),
+            Icon::Previous => (&[&[(19.6, 5.), (19.6, 19.), (7.6, 12.)], &[(4.4, 5.6), (7.1, 5.6), (7.1, 18.4), (4.4, 18.4)]], 1.3),
+            Icon::Quiet | Icon::Low | Icon::Loud => (&[SPEAKER], 1.1),
+            _ => (&[], 0.),
         }
     }
 }
@@ -487,8 +536,42 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// A filled shape with its corners rounded off.
+    fn shape(&self, pts: &[(f32, f32)], radius: f32, color: u32) {
+        let n = pts.len();
+        // A point on the way from one corner to another, but never past the middle.
+        let along = |a: (f32, f32), b: (f32, f32)| {
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let t = (radius / (dx * dx + dy * dy).sqrt().max(0.01)).min(0.5);
+            Vector2 { X: a.0 + dx * t, Y: a.1 + dy * t }
+        };
+        let d2d = tools(|t| t.d2d.clone());
+        let draw = || -> Result<()> {
+            unsafe {
+                let g = d2d.CreatePathGeometry()?;
+                let s = g.Open()?;
+                s.BeginFigure(along(pts[0], pts[n - 1]), D2D1_FIGURE_BEGIN_FILLED);
+                for i in 0..n {
+                    let (p, next) = (pts[i], pts[(i + 1) % n]);
+                    s.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT { point1: Vector2 { X: p.0, Y: p.1 }, point2: along(p, next) });
+                    s.AddLine(along(next, p));
+                }
+                s.EndFigure(D2D1_FIGURE_END_CLOSED);
+                s.Close()?;
+                self.target.FillGeometry(&g, self.with(color), None);
+                Ok(())
+            }
+        };
+        let _ = draw();
+    }
+
     pub fn icon(&self, icon: Icon, x: f32, y: f32, size: f32, color: u32) {
         let k = size / 24.;
+        let (solids, radius) = icon.solids();
+        for s in solids {
+            let p: Vec<_> = s.iter().map(|p| (x + p.0 * k, y + p.1 * k)).collect();
+            self.shape(&p, radius * k, color);
+        }
         for s in icon.strokes() {
             let p: Vec<_> = s.iter().map(|p| (x + p.0 * k, y + p.1 * k)).collect();
             self.line(&p, color, 1.85 * k);

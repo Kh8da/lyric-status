@@ -25,6 +25,7 @@ fn found(j: &Json) -> Option<Found> {
         secs: j.num("duration").unwrap_or(0.),
         synced: text(j, "syncedLyrics"),
         plain: text(j, "plainLyrics"),
+        words: text(j, "lyricsfile").filter(|t| t.contains("words:")),
     })
 }
 

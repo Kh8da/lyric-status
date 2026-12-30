@@ -5,7 +5,7 @@ use crate::{
     config,
     http::Host,
     json::{quote, Json},
-    secret,
+    lrc, secret, setup,
 };
 use std::{
     fs::File,
@@ -31,8 +31,11 @@ const REST: f64 = 10.;
 #[derive(Clone, Debug, Default)]
 pub struct Said {
     pub line: String,
+    /// False when `line` only names the song.
+    pub lyric: bool,
     pub title: String,
     pub artist: String,
+    pub album: String,
     /// Where its cover is on the web, if that is known.
     pub cover: String,
     /// When the song began and ends, in milliseconds since 1970. 0 while paused.
@@ -45,7 +48,7 @@ pub struct Said {
 impl Said {
     /// True when Discord would show the same thing.
     fn same(&self, o: &Said) -> bool {
-        self.line == o.line && self.title == o.title && self.artist == o.artist && self.cover == o.cover && (self.from - o.from).abs() < 2000
+        (&self.line, &self.title, &self.artist, &self.album, &self.cover) == (&o.line, &o.title, &o.artist, &o.album, &o.cover) && (self.from - o.from).abs() < 2000
     }
 }
 
@@ -298,27 +301,43 @@ fn unix_ms() -> i64 {
 
 /// At most 128 of the units Discord counts in, and at least two of them.
 fn fit(s: &str) -> String {
+    // Discord lays everything out from the left, which puts the words of a line
+    // in two alphabets in the wrong order. These marks keep it together.
+    let rtl = lrc::rtl(s);
+    let room = if rtl { 126 } else { 128 };
     let mut n = 0;
     let end = s.char_indices().find(|(_, c)| {
         n += c.len_utf16();
-        n > 127
+        n >= room
     });
-    match end {
-        Some((i, _)) if s.encode_utf16().count() > 128 => format!("{}…", s[..i].trim_end()),
+    let text = match end {
+        Some((i, _)) if s.encode_utf16().count() > room => format!("{}…", s[..i].trim_end()),
         _ if s.encode_utf16().count() < 2 => format!("{s} \u{200b}"),
         _ => s.into(),
-    }
+    };
+    if rtl { format!("\u{2067}{text}\u{2069}") } else { text }
 }
 
+/// The card on the profile: the song, the line under it, then the album.
 fn activity(s: &Said) -> String {
-    let by = if s.artist.is_empty() { s.title.clone() } else { format!("{} · {}", s.title, s.artist) };
     let end = s.to.map_or(String::new(), |t| format!(",\"end\":{t}"));
     let times = if s.from == 0 { String::new() } else { format!(",\"timestamps\":{{\"start\":{}{end}}}", s.from) };
-    let cover = if s.cover.is_empty() { String::new() } else { format!(",\"assets\":{{\"large_image\":{}}}", quote(&s.cover)) };
-    // 2 is "Listening to", and the other 2 puts the line behind it.
+    let second = if s.lyric { &s.line } else { &s.artist };
+    let second = if second.is_empty() { String::new() } else { format!(",\"state\":{}", quote(&fit(second))) };
+    let mut assets = vec![];
+    if !s.cover.is_empty() {
+        assets.push(format!("\"large_image\":{}", quote(&s.cover)));
+    }
+    let third = if s.album.is_empty() && s.lyric { &s.artist } else { &s.album };
+    if !third.is_empty() {
+        assets.push(format!("\"large_text\":{}", quote(&fit(third))));
+    }
+    // 2 is "Listening to". What stands behind it, next to the name, is the second
+    // line at 1 and the first one at 2.
+    let short = if s.lyric { 1 } else { 2 };
     format!(
-        "{{\"type\":2,\"status_display_type\":2,\"details\":{},\"state\":{}{times}{cover}}}",
-        quote(&fit(&s.line)), quote(&fit(&by))
+        "{{\"type\":2,\"status_display_type\":{short},\"details\":{}{second}{times},\"assets\":{{{}}},\"buttons\":[{{\"label\":\"Get Lyric Status\",\"url\":{}}}]}}",
+        quote(&fit(&s.title)), assets.join(","), quote(setup::SITE)
     )
 }
 
@@ -515,11 +534,11 @@ mod tests {
         let (tx, heard) = mpsc::channel();
         let (say, states) = mpsc::channel();
         let next = || heard.recv_timeout(Duration::from_secs(6)).expect("it says something");
-        let line = |j: &Json| j.get("args").and_then(|a| a.get("activity")).and_then(|a| a.str("details")).map(String::from);
+        let line = |j: &Json| j.get("args").and_then(|a| a.get("activity")).and_then(|a| a.str("state")).map(String::from);
         start(move |s| {
             let _ = say.send(s);
         });
-        let said = |l: &str| Some(Said { line: l.into(), title: "Lanterns".into(), artist: "Nora".into(), from: 1000, ..Default::default() });
+        let said = |l: &str| Some(Said { line: l.into(), lyric: true, title: "Lanterns".into(), artist: "Nora".into(), from: 1000, ..Default::default() });
         // Discord is not there yet.
         use_way(Way::Activity);
         show(said("one"));
@@ -578,6 +597,7 @@ mod tests {
     fn lines_fit_what_discord_takes() {
         assert_eq!(fit("♪").encode_utf16().count(), 3);
         assert_eq!(fit("Hello"), "Hello");
+        assert_eq!(fit("چراغ on"), "\u{2067}چراغ on\u{2069}");
         for s in ["a".repeat(128), "a".repeat(129), "ی".repeat(300), "🎵".repeat(80)] {
             let f = fit(&s);
             assert!(f.encode_utf16().count() <= 128, "{}", f.encode_utf16().count());
@@ -587,13 +607,21 @@ mod tests {
 
     #[test]
     fn activities_are_valid() {
-        let s = Said { line: "He said \"go\"\\".into(), title: "T".into(), artist: String::new(), cover: "https://a.test/c.jpg".into(), from: 1000, to: Some(5000), until: None };
+        let s = Said {
+            line: "He said \"go\"\\".into(), lyric: true, title: "T".into(), artist: "Nora".into(), album: "Harbour".into(),
+            cover: "https://a.test/c.jpg".into(), from: 1000, to: Some(5000), until: None,
+        };
         let j = Json::parse(&activity(&s)).unwrap();
-        assert_eq!(j.str("details"), Some("He said \"go\"\\"));
+        assert_eq!((j.str("state"), j.num("status_display_type")), (Some("He said \"go\"\\"), Some(1.)));
         assert_eq!(j.get("timestamps").unwrap().num("end"), Some(5000.));
-        let paused = Json::parse(&activity(&Said { to: None, from: 0, ..s })).unwrap();
-        assert_eq!(paused.get("timestamps"), None);
-        assert_eq!(paused.get("assets").and_then(|a| a.str("large_image")), Some("https://a.test/c.jpg"));
+        let of = |j: &Json, k: &str| j.get("assets").and_then(|a| a.str(k)).map(String::from);
+        assert_eq!((of(&j, "large_image").as_deref(), of(&j, "large_text").as_deref()), (Some("https://a.test/c.jpg"), Some("Harbour")));
+        assert_eq!(j.get("buttons").unwrap().list()[0].str("url"), Some(setup::SITE));
+        let paused = Json::parse(&activity(&Said { to: None, from: 0, album: String::new(), ..s.clone() })).unwrap();
+        assert_eq!((paused.get("timestamps"), of(&paused, "large_text").as_deref()), (None, Some("Nora")));
+        // Without lyrics, the artist takes their place.
+        let bare = Json::parse(&activity(&Said { lyric: false, album: String::new(), cover: String::new(), ..s })).unwrap();
+        assert_eq!((bare.str("state"), bare.num("status_display_type"), of(&bare, "large_text")), (Some("Nora"), Some(2.), None));
     }
 
     #[test]

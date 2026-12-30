@@ -10,13 +10,14 @@ use crate::{
     lrc::{self, Line},
     lrclib::{self, Trouble},
     matching::{Found, Song},
-    media::{self, News},
+    media::{self, Can, News, Order},
     menu::{self, Entry},
     note,
     pixels::Image,
-    setup, store, ui,
+    store, ui,
     view::{self, Page},
     win::{self, wide},
+    words,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -78,6 +79,11 @@ pub struct Now {
     pub lines: Rc<Vec<Line>>,
     /// The line being sung.
     pub on: Option<usize>,
+    /// When the next piece of it goes to Discord, if it goes in pieces.
+    pub piece: Option<u32>,
+    pub can: Can,
+    /// How loud the player is, from 0 to 1.
+    pub loud: Option<f32>,
     pub discord: Option<discord::State>,
 }
 
@@ -134,6 +140,8 @@ pub fn run(show: bool) {
         win::run_messages();
         tray(NIM_DELETE);
         discord::quit();
+        // Last, but not left to Windows: it would end the threads this needs first.
+        gfx::stop();
     }
 }
 
@@ -188,13 +196,27 @@ fn heard(news: News) {
     match news {
         News::Song(song, r) => new_song(song, r, t),
         News::Cover(c) => NOW.with(|n| n.borrow_mut().cover = c.map(Rc::new)),
-        News::Time(r) => NOW.with(|n| n.borrow_mut().clock.hear(r, t)),
+        News::Time(r) => {
+            let on = r.playing && !now().clock.playing;
+            NOW.with(|n| n.borrow_mut().clock.hear(r, t));
+            if on {
+                listen();
+            }
+        }
+        News::Can(can) => {
+            NOW.with(|n| n.borrow_mut().can = can);
+            return view::refresh();
+        }
+        News::Loud(loud) => {
+            NOW.with(|n| n.borrow_mut().loud = loud);
+            return view::refresh();
+        }
         News::Nothing => {
             TURN.fetch_add(1, SeqCst);
             unsafe { KillTimer(MAIN.get(), LOOKUP) };
             NOW.with(|n| {
                 let mut n = n.borrow_mut();
-                *n = Now { turn: n.turn + 1, discord: n.discord.take(), ..Default::default() };
+                *n = Now { turn: n.turn + 1, discord: n.discord.take(), can: n.can, ..Default::default() };
             });
         }
     }
@@ -223,6 +245,7 @@ fn new_song(song: Song, r: Report, t: f64) {
     if known {
         return;
     }
+    listen();
     TURN.fetch_add(1, SeqCst);
     TRIES.set(0);
     match store::load(&song) {
@@ -237,23 +260,27 @@ fn new_song(song: Song, r: Report, t: f64) {
     }
 }
 
-fn put(words: Words, lines: Vec<Line>) {
+fn put(words: Words, mut lines: Vec<Line>) {
     NOW.with(|n| {
         let mut n = n.borrow_mut();
+        words::guess(&mut lines, (n.song.secs * 1000.) as u32);
         (n.words, n.lines, n.on) = (words, Rc::new(lines), None);
     });
 }
 
 /// Finds the line being sung and sets a timer for the next one.
 fn follow() -> bool {
+    let by_word = config::get().words;
     let (changed, wait) = NOW.with(|n| {
         let mut n = n.borrow_mut();
         let at = position(&n);
         // Timers may come a touch early.
         let on = lrc::at(&n.lines, at + 6.);
-        let next = n.lines.get(on.map_or(0, |i| i + 1)).and_then(|l| n.clock.until(l.at as f64, ms()));
-        let changed = on != n.on;
-        n.on = on;
+        let piece = on.filter(|_| by_word).and_then(|i| words::piece(&n.lines[i], at + 6.).1);
+        let next = piece.or(n.lines.get(on.map_or(0, |i| i + 1)).map(|l| l.at));
+        let next = next.and_then(|t| n.clock.until(t as f64, ms()));
+        let changed = (on, piece) != (n.on, n.piece);
+        (n.on, n.piece) = (on, piece);
         (changed, next)
     });
     unsafe {
@@ -267,21 +294,31 @@ fn follow() -> bool {
 
 /// What Discord should show now.
 fn wanted(n: &Now, c: &config::Config) -> Option<Said> {
-    if !c.on || n.words != Words::Here || (!n.clock.playing && c.clear_on_pause) {
+    let lyric = n.words == Words::Here;
+    let bare = c.always && matches!(n.words, Words::Missing | Words::Removed | Words::Offline);
+    if !c.on || !(lyric || bare) || (!n.clock.playing && c.clear_on_pause) {
         return None;
     }
     let at = position(n);
-    let line = match n.on.map(|i| n.lines[i].text.as_str()) {
-        // Before the singing starts.
-        None => format!("{} {}", lrc::BREAK, n.song.title),
-        Some(l) if c.title => format!("{} · {l}", n.song.title),
-        Some(l) => l.into(),
+    let (title, artist) = (&n.song.title, &n.song.artist);
+    let by = if artist.is_empty() { title.clone() } else { format!("{title} · {artist}") };
+    let line = match n.on.map(|i| &n.lines[i]) {
+        _ if bare => format!("{} {by}", lrc::BREAK),
+        // Before the singing starts. An activity has the title already.
+        None => format!("{} {}", lrc::BREAK, if c.status { title } else { artist }).trim_end().into(),
+        Some(l) => {
+            let text = if c.words { words::piece(l, at + 6.).0 } else { &l.text };
+            if c.status && c.title { format!("{title} · {text}") } else { text.into() }
+        }
     };
-    let mut s = Said { line, title: n.song.title.clone(), artist: n.song.artist.clone(), cover: n.web_cover.clone().unwrap_or_default(), ..Default::default() };
+    let mut s = Said {
+        line, lyric, title: title.clone(), artist: artist.clone(), album: n.song.album.clone(),
+        cover: n.web_cover.clone().unwrap_or_default(), ..Default::default()
+    };
     if n.clock.playing {
         s.from = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64) - at as i64;
         s.to = (n.song.secs > 0.).then(|| s.from + (n.song.secs * 1000.) as i64);
-        let next = n.lines.get(n.on.map_or(0, |i| i + 1)).map(|l| l.at as f64);
+        let next = n.piece.or(n.lines.get(n.on.map_or(0, |i| i + 1)).map(|l| l.at)).map(f64::from);
         let end = next.or((n.song.secs > 0.).then_some(n.song.secs * 1000.));
         s.until = end.and_then(|e| n.clock.until(e, ms())).map(|w| Instant::now() + Duration::from_millis(w as u64));
     }
@@ -309,7 +346,7 @@ pub fn shown(n: &Now) -> (String, bool) {
         _ if !c.on => "Nothing, lyrics are off",
         Words::Quiet => "Nothing is playing",
         Words::Looking => "Looking for lyrics",
-        Words::Here => "Nothing while the song is paused",
+        _ if n.words == Words::Here || c.always => "Nothing while the song is paused",
         _ => "Nothing, this song has no lyrics",
     };
     (why.into(), false)
@@ -329,6 +366,54 @@ fn find_cover(n: &Now) {
             }
         }
     });
+}
+
+// ---- the player ----
+
+/// Finds out how loud the player is, for the window.
+pub fn listen() {
+    if view::is_open() {
+        media::order(Order::Listen);
+    }
+}
+
+/// Changes something at once and lets the player catch up.
+fn ahead(o: Order, f: impl FnOnce(&mut Now)) {
+    NOW.with(|n| f(&mut n.borrow_mut()));
+    media::order(o);
+    follow();
+    tell();
+    view::refresh();
+}
+
+pub fn play_or_pause() {
+    ahead(Order::Toggle, |n| {
+        let on = !n.clock.playing;
+        n.clock.play(on, ms());
+    });
+}
+
+pub fn skip(forward: bool) {
+    media::order(if forward { Order::Next } else { Order::Back });
+}
+
+/// Goes to a place in the song, in milliseconds.
+pub fn seek(to: f64) {
+    let to = to.clamp(0., (now().song.secs * 1000. - 500.).max(0.));
+    ahead(Order::Seek(to), |n| n.clock.jump(to, ms()));
+}
+
+/// From 0 to 1.
+pub fn set_loud(to: f32) {
+    let to = to.clamp(0., 1.);
+    NOW.with(|n| n.borrow_mut().loud = Some(to));
+    media::order(Order::Loud(to));
+    view::refresh();
+}
+
+pub fn play_entry() -> Entry {
+    let (icon, text) = if now().clock.playing { (Icon::Pause, "Pause") } else { (Icon::Play, "Play") };
+    Entry::new(icon, text, play_or_pause)
 }
 
 // ---- lyrics ----
@@ -372,11 +457,7 @@ fn found(turn: u32, r: Result<Option<Found>, Trouble>) {
 
 /// Uses these lyrics for the song that is playing, now and in future.
 pub fn use_found(f: &Found) {
-    let lines = match (&f.synced, &f.plain) {
-        (Some(s), _) => lrc::read(s),
-        (_, Some(p)) => lrc::plain(p),
-        _ => vec![],
-    };
+    let lines = f.lines();
     if !lines.is_empty() {
         use_lines(lines);
     }
@@ -514,13 +595,18 @@ pub fn switch_entry() -> Entry {
 
 fn tray_menu() {
     note::stop_playing();
-    menu::open(vec![
-        Entry::new(Icon::Window, "Open", || view::open(Page::Now)),
-        switch_entry(),
-        Entry::new(Icon::Find, "Find lyrics", || view::open(Page::Find)).split(),
-        Entry::new(Icon::Sliders, "Settings", || view::open(Page::Settings)),
-        Entry::new(Icon::Power, "Quit", quit).split(),
-    ]);
+    let can = now().can;
+    let mut v = vec![Entry::new(Icon::Window, "Open", || view::open(Page::Now)), switch_entry()];
+    if can.toggle {
+        v.push(play_entry().split());
+        if can.next {
+            v.push(Entry::new(Icon::Next, "Next song", || skip(true)));
+        }
+    }
+    v.push(Entry::new(Icon::Find, "Find lyrics", || view::open(Page::Find)).split());
+    v.push(Entry::new(Icon::Sliders, "Settings", || view::open(Page::Settings)));
+    v.push(Entry::new(Icon::Power, "Quit", quit).split());
+    menu::open(v);
 }
 
 unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -592,10 +678,6 @@ pub fn browse(url: &str) {
     unsafe { ShellExecuteW(null_mut(), std::ptr::null(), wide(url).as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
 }
 
-pub fn site() {
-    browse(setup::HOMEPAGE);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -615,9 +697,26 @@ mod tests {
         assert_eq!((s.line.as_str(), s.to.unwrap() - s.from), ("one", 100_000));
         let left = s.until.unwrap().saturating_duration_since(Instant::now()).as_millis();
         assert!((7900..=8000).contains(&left), "{left}");
-        assert_eq!(wanted(&at(1000., true), &c).unwrap().line, "♪ Lanterns");
+        assert_eq!(wanted(&at(1000., true), &c).unwrap().line, "♪ Nora");
         c.title = true;
+        assert_eq!(wanted(&at(25_000., true), &c).unwrap().line, "two", "the title stands above it already");
+        c.status = true;
         assert_eq!(wanted(&at(25_000., true), &c).unwrap().line, "Lanterns · two");
+        assert_eq!(wanted(&at(1000., true), &c).unwrap().line, "♪ Lanterns");
+    }
+
+    #[test]
+    fn songs_without_lyrics_show_only_when_asked_to() {
+        let mut c = config::Config::default();
+        let mut n = Now { words: Words::Missing, lines: Rc::default(), on: None, ..at(12_000., true) };
+        assert!(wanted(&n, &c).is_none());
+        c.always = true;
+        let s = wanted(&n, &c).unwrap();
+        assert_eq!((s.line.as_str(), s.lyric, s.until), ("♪ Lanterns · Nora", false, s.until));
+        n.words = Words::Looking;
+        assert!(wanted(&n, &c).is_none(), "the lyrics may come any moment");
+        n.words = Words::Quiet;
+        assert!(wanted(&n, &c).is_none());
     }
 
     #[test]

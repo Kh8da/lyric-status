@@ -25,6 +25,8 @@ pub struct Clock {
     rate: f64,
     pub playing: bool,
     stamp: i64,
+    /// Until then, reports from before a jump are not believed.
+    hold: f64,
 }
 
 impl Clock {
@@ -42,7 +44,17 @@ impl Clock {
     pub fn restart(&mut self, r: Report, now: f64, first: bool) {
         // Some players name the new song before they reset the position.
         let old = !first && r.stamp == self.stamp;
-        *self = Self { at: if old { 0. } else { place(&r) }, since: now, rate: speed(&r), playing: r.playing, stamp: r.stamp };
+        *self = Self { at: if old { 0. } else { place(&r) }, since: now, rate: speed(&r), playing: r.playing, stamp: r.stamp, hold: 0. };
+    }
+
+    /// Goes to a place in the song without waiting for the player to say so.
+    pub fn jump(&mut self, ms: f64, now: f64) {
+        (self.at, self.since, self.hold) = (ms.max(0.), now, now + 700.);
+    }
+
+    /// Pauses or goes on, before the player says so.
+    pub fn play(&mut self, on: bool, now: f64) {
+        (self.at, self.since, self.playing) = (self.at(now), now, on);
     }
 
     /// The same song goes on.
@@ -51,14 +63,14 @@ impl Clock {
         let news = r.stamp != self.stamp;
         let resumed = r.playing && !self.playing;
         let said = place(&r);
-        let at = if !news {
+        let at = if !news || (now < self.hold && (said - here).abs() > LATE) {
             here
         } else if said >= here || here - said > LATE || resumed {
             said
         } else {
             here
         };
-        *self = Self { at, since: now, rate: speed(&r), playing: r.playing, stamp: r.stamp };
+        *self = Self { at, since: now, rate: speed(&r), playing: r.playing, stamp: r.stamp, hold: self.hold };
     }
 }
 
@@ -123,6 +135,22 @@ mod tests {
         assert_eq!(c.at(1100.), 10_000.);
         c.hear(say(90_000., 0., true, 3), 1200.);
         assert_eq!(c.at(1200.), 90_000.);
+    }
+
+    #[test]
+    fn jumps_at_once_and_then_listens_again() {
+        let mut c = started(10_000.);
+        c.jump(90_000., 1000.);
+        // Written down before the player got there.
+        c.hear(say(10_100., 0., true, 2), 1100.);
+        assert_eq!(c.at(1100.), 90_100.);
+        c.hear(say(90_300., 0., true, 3), 1300.);
+        assert_eq!(c.at(1300.), 90_300.);
+        // It never went there after all.
+        c.hear(say(11_000., 0., true, 4), 2000.);
+        assert_eq!(c.at(2000.), 11_000.);
+        c.play(false, 2500.);
+        assert_eq!((c.at(9000.), c.playing), (11_500., false));
     }
 
     #[test]

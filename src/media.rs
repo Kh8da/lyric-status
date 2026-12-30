@@ -1,9 +1,9 @@
 //! What is playing, from Windows' media controls. Everything here waits for
 //! Windows to speak up; nothing is asked on a schedule.
 
-use crate::{clock::Report, matching::Song, pixels::Image};
+use crate::{clock::Report, matching::Song, pixels::Image, sound::Sound};
 use std::{
-    sync::mpsc::{channel, Receiver, Sender},
+    sync::{mpsc::{channel, Receiver, Sender}, Mutex},
     time::Duration,
 };
 use windows::{
@@ -30,11 +30,48 @@ pub enum News {
     Cover(Option<Image>),
     /// The same song paused, went on or jumped.
     Time(Report),
+    /// What the player lets others do.
+    Can(Can),
+    /// How loud the player is, if it can be told.
+    Loud(Option<f32>),
     Nothing,
+}
+
+/// Which of its buttons a player offers.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Can {
+    pub toggle: bool,
+    pub next: bool,
+    pub back: bool,
+    pub seek: bool,
+}
+
+/// Something the player should do.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Order {
+    Toggle,
+    Next,
+    Back,
+    /// Go to this many milliseconds into the song.
+    Seek(f64),
+    /// From 0 to 1.
+    Loud(f32),
+    /// See how loud it is now.
+    Listen,
+}
+
+/// Where orders go while there is someone to follow them.
+static ORDERS: Mutex<Option<Sender<Poke>>> = Mutex::new(None);
+
+pub fn order(o: Order) {
+    if let Some(to) = &*ORDERS.lock().unwrap() {
+        let _ = to.send(Poke::Do(o));
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Poke {
+    Do(Order),
     /// Players came or went.
     Players,
     /// A player has a new song or cover.
@@ -76,6 +113,34 @@ impl Watched {
         ];
         Ok(Self(s, tokens))
     }
+    fn can(&self) -> Can {
+        let Ok(c) = self.0.GetPlaybackInfo().and_then(|p| p.Controls()) else { return Can::default() };
+        let on = |r: Result<bool>| r.unwrap_or(false);
+        Can {
+            toggle: on(c.IsPlayPauseToggleEnabled()) || on(c.IsPauseEnabled()) || on(c.IsPlayEnabled()),
+            next: on(c.IsNextEnabled()), back: on(c.IsPreviousEnabled()), seek: on(c.IsPlaybackPositionEnabled()),
+        }
+    }
+    /// False when the player would not do it.
+    fn obey(&self, o: Order) -> bool {
+        let s = &self.0;
+        let r = match o {
+            Order::Toggle => match s.TryTogglePlayPauseAsync().and_then(|r| r.join()) {
+                Ok(true) => return true,
+                // Some only know one or the other.
+                _ if self.status() == Status::Playing => s.TryPauseAsync(),
+                _ => s.TryPlayAsync(),
+            },
+            Order::Next => s.TrySkipNextAsync(),
+            Order::Back => s.TrySkipPreviousAsync(),
+            Order::Seek(ms) => {
+                let start = s.GetTimelineProperties().and_then(|t| t.StartTime()).map_or(0, |t| t.Duration);
+                s.TryChangePlaybackPositionAsync(start + (ms * TICKS) as i64)
+            }
+            Order::Loud(_) | Order::Listen => return true,
+        };
+        r.and_then(|r| r.join()).unwrap_or(false)
+    }
     fn status(&self) -> Status {
         self.0.GetPlaybackInfo().and_then(|p| p.PlaybackStatus()).unwrap_or(Status::Closed)
     }
@@ -102,6 +167,7 @@ fn choose(manager: &Manager, all: &[Watched]) -> Option<usize> {
 
 fn follow(tell: &impl Fn(News)) -> Result<()> {
     let (to, from) = channel();
+    *ORDERS.lock().unwrap() = Some(to.clone());
     let manager = Manager::RequestAsync()?.join()?;
     let poke = |to: Sender<Poke>| move || {
         let _ = to.send(Poke::Players);
@@ -114,12 +180,34 @@ fn follow(tell: &impl Fn(News)) -> Result<()> {
     let mut all = vec![];
     let mut last: Option<(Song, String, u64)> = None;
     let mut pokes = vec![Poke::Players];
+    let (mut can, mut sound) = (Can::default(), Sound::default());
     loop {
         if pokes.contains(&Poke::Players) {
             all = manager.GetSessions()?.into_iter().filter_map(|s| Watched::new(s, &to).ok()).collect::<Vec<_>>();
         }
-        let fresh = pokes.iter().any(|p| *p != Poke::Time);
+        let fresh = pokes.iter().any(|p| matches!(p, Poke::Players | Poke::Song));
         let on = choose(&manager, &all).map(|i| &all[i]);
+        for p in &pokes {
+            match (p, on) {
+                (Poke::Do(Order::Loud(v)), _) => sound.set(*v),
+                (Poke::Do(Order::Listen), Some(w)) => {
+                    sound = Sound::of(&w.0.SourceAppUserModelId().unwrap_or_default().to_string());
+                    tell(News::Loud(sound.level()));
+                }
+                // The window already shows it as done, so it has to hear when it is not.
+                (Poke::Do(o), Some(w)) if !w.obey(*o) => tell(News::Time(report(w, w.status()).0)),
+                _ => {}
+            }
+        }
+        if pokes.iter().all(|p| matches!(p, Poke::Do(_))) {
+            pokes = next(&from);
+            continue;
+        }
+        let able = on.map_or(Can::default(), Watched::can);
+        if able != can {
+            can = able;
+            tell(News::Can(can));
+        }
         match on.map(|w| (w, w.status())) {
             // Between two songs. More is sure to follow.
             Some((_, Status::Changing | Status::Opened)) => {}
@@ -151,7 +239,9 @@ fn follow(tell: &impl Fn(News)) -> Result<()> {
 /// Waits for a change, then takes everything that arrives with it.
 fn next(from: &Receiver<Poke>) -> Vec<Poke> {
     let mut v: Vec<Poke> = from.recv().into_iter().collect();
-    while let Ok(p) = from.recv_timeout(Duration::from_millis(25)) {
+    // Orders are not kept waiting.
+    while !matches!(v.last(), Some(Poke::Do(_))) {
+        let Ok(p) = from.recv_timeout(Duration::from_millis(25)) else { break };
         v.push(p);
         if v.len() > 40 {
             break;
@@ -234,9 +324,11 @@ fn decode(file: &[u8]) -> Result<Image> {
     }
 }
 
+/// How many of Windows' units of time a millisecond has.
+const TICKS: f64 = 10_000.;
+
 /// The position now, and the length in seconds.
 fn report(w: &Watched, status: Status) -> (Report, f64) {
-    const TICKS: f64 = 10_000.;
     let playing = status == Status::Playing;
     let rate = w.0.GetPlaybackInfo().and_then(|p| p.PlaybackRate()).and_then(|r| r.Value()).unwrap_or(1.);
     let Ok(t) = w.0.GetTimelineProperties() else {
@@ -272,6 +364,11 @@ mod tests {
             News::Song(s, r) => println!("song {s:?} {r:?}"),
             News::Cover(c) => println!("cover {:?}", c.map(|c| (c.w, c.h))),
             News::Time(r) => println!("time {r:?}"),
+            News::Can(c) => {
+                println!("{c:?}");
+                order(Order::Listen);
+            }
+            News::Loud(l) => println!("loud {l:?}"),
             News::Nothing => println!("nothing"),
         });
         std::thread::sleep(Duration::from_secs(8));

@@ -1,6 +1,6 @@
 //! The lyrics as they flow past, the line being sung lit up in its place.
 
-use crate::{geom::Rect, gfx::{self, Mask}, lrc::{self, Line}, ui::{self, Spring}};
+use crate::{geom::Rect, gfx::{self, Mask, Stretch}, lrc::{self, Line}, ui::{self, Spring}};
 
 /// Height of the letters, at 100%.
 const SIZE: f32 = 25.;
@@ -12,6 +12,10 @@ const SMALL: f32 = 0.94;
 const REST: f32 = 0.4;
 /// How long a glance ahead lasts before it goes back.
 const GLANCE: f64 = 3.;
+/// How bright the words still to come are, in the line being sung.
+const AHEAD: f32 = 0.42;
+/// How soft the edge of the light is as it moves over the words, at 100%.
+const SOFT: f32 = 16.;
 
 struct Verse {
     text: String,
@@ -22,8 +26,21 @@ struct Verse {
     /// How brightly it shows, and how large.
     a: f32,
     k: f32,
+    /// The same as it was drawn last.
+    was: (f32, f32),
     mask: Option<Mask>,
+    marks: Vec<(u32, usize)>,
 }
+
+/// A stretch of the line being sung, and when the light moves over it.
+struct Beat {
+    at: Stretch,
+    from: f64,
+    to: f64,
+}
+
+/// One row of the line being sung: its top and bottom, and how lit each pixel is.
+type Row = (f32, f32, Vec<u16>);
 
 pub struct Flow {
     /// Where on the window it is.
@@ -35,12 +52,27 @@ pub struct Flow {
     /// Where it was when it was drawn last, and how far lines have changed since.
     drawn: f32,
     faded: f32,
+    /// Lights up the words one by one.
+    pub by_word: bool,
+    /// Where in the song it is, in milliseconds, and whether it plays.
+    pub song: (f64, bool),
+    beats: Vec<Beat>,
+    /// The moment that was drawn last. None shows the line whole.
+    lit: Option<f64>,
+    singing: bool,
     /// Looking elsewhere with the wheel, by this much and until then.
     away: f32,
     until: f64,
     last: f64,
     busy: bool,
     leaving: bool,
+}
+
+impl Beat {
+    /// How much of it is done at a moment, from 0 to 1.
+    fn done(&self, ms: f64) -> f32 {
+        if ms >= self.to { 1. } else { ((ms - self.from) / (self.to - self.from)).clamp(0., 1.) as f32 }
+    }
 }
 
 /// The colour of the letters, multiplied by each alpha there is.
@@ -76,14 +108,70 @@ impl Flow {
             // Measuring draws nothing, so even long songs open at once.
             let high = gfx::verse_height(&l.text, SIZE * k, at.w());
             let rtl = if l.text == lrc::BREAK { song } else { lrc::rtl(&l.text) };
-            let v = Verse { text: l.text.clone(), rtl, mid: y + high / 2., high, a: 0., k: SMALL, mask: None };
+            let v = Verse { text: l.text.clone(), rtl, mid: y + high / 2., high, a: 0., k: SMALL, was: (0., SMALL), mask: None, marks: l.marks.clone() };
             y += high + (GAP * k).round();
             v
         }).collect();
-        let mut f = Self { at, k, list, on, y: Spring::default(), drawn: 0., faded: 0., away: 0., until: 0., last: 0., busy: true, leaving: false };
-        f.y.x = f.goal();
+        let mut f = Self { at, k, list, on, y: Spring::default(), drawn: 0., faded: 0., by_word: false, song: (0., false), beats: vec![], lit: None, singing: false, away: 0., until: 0., last: 0., busy: true, leaving: false };
         f.settle();
         f
+    }
+
+    /// Takes everything as it is now for drawing.
+    fn keep(&mut self) {
+        (self.drawn, self.faded) = (self.y.x, 0.);
+        self.list.iter_mut().for_each(|v| v.was = (v.a, v.k));
+    }
+
+    /// Lights up words from now on, or whole lines.
+    pub fn set_by_word(&mut self, on: bool) {
+        self.by_word = on;
+        self.find_beats();
+        self.busy = true;
+    }
+
+    /// Works out when the light passes each stretch of the line being sung.
+    fn find_beats(&mut self) {
+        self.beats.clear();
+        self.lit = None;
+        let Some(v) = self.on.and_then(|i| self.list.get(i)).filter(|v| self.by_word && v.marks.len() > 1) else { return };
+        let places: Vec<usize> = v.marks.iter().map(|m| m.1).collect();
+        for (at, m) in gfx::stretches(&v.text, SIZE * self.k, self.at.w(), &places).into_iter().zip(v.marks.windows(2)) {
+            let (from, to) = (m[0].0 as f64, m[1].0 as f64);
+            // A word that wraps shares its time between its rows.
+            let all: f32 = at.iter().map(|s| s.r - s.l).sum();
+            let mut done = 0.;
+            for s in at {
+                let t = |x: f32| from + (to - from) * (x / all) as f64;
+                self.beats.push(Beat { at: s, from: t(done), to: t(done + s.r - s.l) });
+                done += s.r - s.l;
+            }
+        }
+        self.lit = (!self.beats.is_empty()).then_some(self.song.0);
+    }
+
+    /// How many pixels of the line the light has passed at a moment.
+    fn passed(&self, ms: f64) -> f32 {
+        self.beats.iter().map(|b| b.at.r - b.at.l + SOFT * self.k).zip(&self.beats).map(|(w, b)| w * b.done(ms)).sum()
+    }
+
+    /// How lit every pixel of the line being sung is.
+    fn rows(&self, ms: f64) -> Vec<Row> {
+        let (soft, w) = (SOFT * self.k, self.at.w().max(1) as usize);
+        let mut rows: Vec<Row> = vec![];
+        for b in &self.beats {
+            let s = &b.at;
+            let i = rows.iter().position(|r| (r.0 - s.t).abs() < 2.).unwrap_or_else(|| {
+                rows.push((s.t, s.b, vec![0; w]));
+                rows.len() - 1
+            });
+            let edge = b.done(ms) * (s.r - s.l + soft);
+            for x in (s.l.floor().max(0.) as usize)..(s.r.ceil() as usize).min(w) {
+                let far = if s.rtl { s.r - x as f32 - 0.5 } else { x as f32 + 0.5 - s.l };
+                rows[i].2[x] = rows[i].2[x].max((((edge - far.max(0.)) / soft).clamp(0., 1.) * 256.) as u16);
+            }
+        }
+        rows
     }
 
     /// Everything where it belongs, at once.
@@ -92,6 +180,7 @@ impl Flow {
         for i in 0..self.list.len() {
             (self.list[i].a, self.list[i].k) = self.rest(i);
         }
+        self.keep();
     }
 
     /// Fades in from nothing.
@@ -142,6 +231,7 @@ impl Flow {
             }
             self.on = on;
             self.busy = true;
+            self.find_beats();
         }
     }
 
@@ -159,8 +249,43 @@ impl Flow {
         (self.away != 0.).then_some(self.until)
     }
 
-    /// Moves everything along. True when the picture has changed.
-    pub fn step(&mut self, now: f64, motion: bool) -> bool {
+    /// Moves the light over the words. True when that can be seen.
+    fn light(&mut self, motion: bool) -> bool {
+        let last = self.beats.last().map_or(0., |b| b.to);
+        let (ms, plays) = self.song;
+        self.singing = motion && plays && !self.beats.is_empty() && ms < last;
+        let new = (motion && !self.beats.is_empty()).then_some(ms);
+        let seen = match (self.lit, new) {
+            (Some(a), Some(b)) => {
+                let (a, b) = (self.passed(a), self.passed(b));
+                // The edge is so soft that a smaller step cannot be seen.
+                (a - b).abs() >= 1.2 || (a != b && !self.singing)
+            }
+            (a, b) => a.is_some() != b.is_some(),
+        };
+        if seen {
+            self.lit = new;
+        }
+        seen
+    }
+
+    /// Moves everything along. Returns the part of the picture that has changed.
+    pub fn step(&mut self, now: f64, motion: bool) -> Rect {
+        let lit = self.light(motion);
+        if self.moved(now, motion) {
+            self.keep();
+            return self.at;
+        }
+        match self.on.filter(|_| lit) {
+            Some(i) => {
+                let (mid, half) = (self.place(i), self.list[i].high / 2. + 2.);
+                Rect::new(self.at.l, (mid - half).floor() as i32, self.at.r, (mid + half).ceil() as i32).and(&self.at)
+            }
+            None => Rect::default(),
+        }
+    }
+
+    fn moved(&mut self, now: f64, motion: bool) -> bool {
         if self.away != 0. && now >= self.until {
             self.away = 0.;
             self.busy = true;
@@ -201,20 +326,16 @@ impl Flow {
         }
         // Gliding to a stop, it moves too little to see from one frame to the next.
         self.faded += most;
-        let seen = !busy || (self.y.x - self.drawn).abs() >= 0.08 || self.faded >= 0.006;
-        if seen {
-            (self.drawn, self.faded) = (self.y.x, 0.);
-        }
-        seen
+        !busy || (self.y.x - self.drawn).abs() >= 0.08 || self.faded >= 0.006
     }
 
     pub fn moving(&self) -> bool {
-        self.busy
+        self.busy || self.singing
     }
 
     /// Where line `i` is now: its middle on the window.
     fn place(&self, i: usize) -> f32 {
-        self.at.t as f32 + (self.at.h() as f32 * REST).round() + self.list[i].mid - self.y.x
+        self.at.t as f32 + (self.at.h() as f32 * REST).round() + self.list[i].mid - self.drawn
     }
 
     /// The line at a point.
@@ -253,21 +374,25 @@ impl Flow {
             let t = (y - self.at.t) as f32 / self.at.h() as f32;
             (t / 0.22).min((1. - t) / 0.34).clamp(0., 1.)
         };
+        let rows = self.lit.map(|ms| self.rows(ms)).unwrap_or_default();
         for (i, v) in self.list.iter().enumerate() {
             let Some(m) = &v.mask else { continue };
+            let (solid, size) = v.was;
+            let rows = if self.on == Some(i) && !self.leaving { &rows[..] } else { &[] };
             let mid = self.place(i);
             // Two steps in the mask are one pixel at full size.
-            let step = 2. / v.k;
+            let step = 2. / size;
             let (w, h) = (m.w as f32 / step, m.h as f32 / step);
             // Shrinks towards the side where the line starts.
             let left = if v.rtl { self.at.r as f32 - w } else { self.at.l as f32 };
             let top = mid - h / 2.;
             let r = Rect::new(left.floor() as i32, top.floor() as i32, (left + w).ceil() as i32, (top + h).ceil() as i32).and(&clip);
             for y in r.t..r.b {
-                let a = v.a * edge(y);
+                let a = solid * edge(y);
                 if a < 0.004 {
                     continue;
                 }
+                let ahead = (solid.min(AHEAD) * edge(y) * 256.) as u32;
                 let sy = (y as f32 + 0.5 - top) * step - 0.5;
                 let (y0, fy) = (sy.floor() as i32, ((sy - sy.floor()) * 256.) as u32);
                 let inside = |y: i32| (0..m.h).contains(&y);
@@ -285,6 +410,8 @@ impl Flow {
                 let start = ((y - from.1) * row - from.0) as isize;
                 let out = &mut px[(start + l as isize) as usize..(start + end as isize) as usize];
                 let fade = (a * 256.) as u32;
+                let row_y = sy / 2.;
+                let shine = rows.iter().find(|r| row_y < r.1).or(rows.last()).map(|r| &r.2[..]);
                 // Counts in 1/65536 steps of the mask, which is plenty for a line.
                 let mut sx = (((l as f32 + 0.5 - left) * step - 0.5) * 65536.) as i32;
                 let by = (step * 65536.) as i32;
@@ -296,6 +423,10 @@ impl Flow {
                     if a | b | c | d == 0 {
                         continue;
                     }
+                    let fade = match shine {
+                        Some(s) => ahead + ((fade - ahead) * s[(x0 as usize >> 1).min(s.len() - 1)] as u32 >> 8),
+                        None => fade,
+                    };
                     let (above, below) = (a * (256 - fx) + b * fx, c * (256 - fx) + d * fx);
                     let a = ((above * (256 - fy) + below * fy) >> 16) * fade >> 8;
                     // White, as solid as the letters are here.
@@ -311,7 +442,7 @@ mod tests {
     use super::*;
 
     fn song(n: usize) -> Vec<Line> {
-        (0..n).map(|i| Line { at: i as u32 * 3000, text: format!("Line {i} of a song that was made up for this") }).collect()
+        (0..n).map(|i| Line { at: i as u32 * 3000, text: format!("Line {i} of a song that was made up for this"), ..Default::default() }).collect()
     }
     fn run(f: &mut Flow, now: &mut f64, secs: f64, hz: f64) -> f32 {
         let (mut most, end) = (0f32, *now + secs);
@@ -381,5 +512,37 @@ mod tests {
         f.prepare();
         f.draw(&mut [0; 400], 20, (0, 0), Rect::new(0, 0, 20, 20));
         assert_eq!(f.line_at((5, 5)), None);
+    }
+
+    #[test]
+    fn words_light_up_in_the_order_they_are_sung() {
+        for text in ["So I hung paper lanterns by the pier, one for every year", "پس کنار آب فانوس کاغذی آویختم، یکی برای هر سال"] {
+            let mut lines = vec![Line { at: 1000, text: text.into(), ..Default::default() }, Line { at: 7000, text: "next".into(), ..Default::default() }];
+            crate::words::guess(&mut lines, 9000);
+            let at = Rect::xywh(0, 0, 360, 200);
+            let mut f = Flow::new(at, 1., &lines, Some(0));
+            f.set_by_word(true);
+            let (mut now, mut before, mut seen) = (1., 0., 0);
+            for ms in (1000..7000).step_by(4) {
+                now += 0.004;
+                f.song = (ms as f64, true);
+                seen += !f.step(now, true).empty() as i32;
+                let here = f.passed(ms as f64);
+                assert!(here >= before && here - before < 9., "{before} {here}");
+                before = here;
+            }
+            let rows = f.rows(1200.);
+            assert!(rows.len() > 1, "it wraps");
+            let ends = |r: &Row| (r.2[..90].iter().map(|v| *v as u32).sum::<u32>(), r.2[270..].iter().map(|v| *v as u32).sum::<u32>());
+            let (left, right) = ends(&rows[0]);
+            assert!(if lrc::rtl(text) { right > left } else { left > right }, "it starts where reading starts");
+            assert!(rows[1].2.iter().all(|v| *v == 0), "the second row waits");
+            assert!(f.rows(7000.).iter().all(|r| r.2.iter().filter(|v| **v == 256).count() > 40));
+            assert!(seen > 100 && !f.moving(), "at rest once all of it is sung");
+            // Paused, it stays where it is.
+            f.song = (2000., false);
+            f.step(now + 0.1, true);
+            assert!(!f.moving() && f.step(now + 0.2, true).empty());
+        }
     }
 }

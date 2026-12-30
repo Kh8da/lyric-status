@@ -13,7 +13,7 @@ use crate::{
     list::Scroll,
     lrc::Line,
     lrclib::Trouble,
-    matching::Found,
+    matching::{self, Found},
     menu::{self, Entry},
     pixels::Image,
     setup,
@@ -54,6 +54,14 @@ enum Id {
     Close,
     /// The button shown when there are no lyrics.
     Help,
+    /// Shows such songs on Discord all the same.
+    Anyway,
+    Time,
+    Previous,
+    Play,
+    Next,
+    Mute,
+    Loud,
     OnOff,
     Field,
     Hit(usize),
@@ -64,10 +72,12 @@ enum Id {
     Token,
     Pause,
     Title,
+    Always,
     Startup,
     Tint,
-    Site,
+    Words,
     Code,
+    Donate,
 }
 
 /// A switch, and how far over it was last drawn.
@@ -115,6 +125,14 @@ struct State {
     down: Option<Id>,
     focus: Option<Id>,
     motion: bool,
+    /// The time or the loudness, while the mouse has hold of it.
+    held: Option<(Id, f32)>,
+    /// From paused, 0, to playing, 1.
+    beat: Anim,
+    beat_drawn: f32,
+    /// How loud it was before the speaker was pressed.
+    before: f32,
+
     /// Other windows hide it, so moving would be for nobody.
     hidden: bool,
     last: f64,
@@ -183,6 +201,7 @@ pub fn open(page: Page) {
         OPEN.set(h);
         // Discord may have been opened since the last try.
         discord::look();
+        app::listen();
         if let Some(s) = state() {
             s.set_page(page, h);
             s.timers(h);
@@ -330,17 +349,19 @@ impl State {
     fn new(card: Card, shown: Shown, cfg: config::Config, startup: bool) -> Self {
         let b = card.bounds();
         let custom = cfg.status as u8 as f32;
+        let beat = shown.now.clock.playing as u8 as f32;
         let none = Rc::new(Image::default());
         let mut s = Self {
             card, page: Page::Now, slide: None, enter: Anim::still(1.), t: 1., back: false, was: Page::Now,
-            hover: None, glow: Glow::default(), down: None, focus: None, motion: ui::motion(), hidden: false, last: ui::now(),
+            hover: None, glow: Glow::default(), down: None, focus: None, motion: ui::motion(),
+            held: None, beat: Anim::gliding(beat), beat_drawn: beat, before: 0.5, hidden: false, last: ui::now(),
             shown: Shown::default(), gone: None, swap: Anim::still(1.), swapped: 1., cover: None, old_cover: None,
             flow: Flow::new(b, 1., &[], None), old_flow: None,
             back_from: none.clone(), back_to: none, back_t: Anim::still(1.), back_at: 0., tint: cfg.tint,
             field: Field::default(), asked: String::new(), caret: false, hits: vec![], hunt: Hunt::Idle, scroll: Scroll::default(),
             switches: vec![
                 switch(Id::OnOff, cfg.on), switch(Id::Pause, cfg.clear_on_pause), switch(Id::Title, cfg.title),
-                switch(Id::Startup, startup), switch(Id::Tint, cfg.tint),
+                switch(Id::Always, cfg.always), switch(Id::Startup, startup), switch(Id::Tint, cfg.tint), switch(Id::Words, cfg.words),
             ],
             way: Anim::gliding(custom), way_drawn: custom, token: Anim::gliding(custom), token_drawn: custom, cfg,
         };
@@ -379,15 +400,24 @@ impl State {
         Rc::new(self.card.filled(&backdrop(b.r, b.b, self.shown.now.cover.as_deref().filter(|_| self.tint))).img)
     }
     fn new_flow(&self, lines: &[Line], on: Option<usize>) -> Flow {
-        Flow::new(self.flow_at(), self.card.k, lines, on)
+        let mut f = Flow::new(self.flow_at(), self.card.k, lines, on);
+        f.song = self.moment();
+        f.set_by_word(self.cfg.words);
+        f
     }
     fn fit_cover(&self) -> Option<Image> {
         let n = self.u(58.);
         self.shown.now.cover.as_ref().map(|c| c.fitted(n, n))
     }
+    /// Where in the song it is, and whether it plays.
+    fn moment(&self) -> (f64, bool) {
+        (app::position(&self.shown.now), self.shown.now.clock.playing)
+    }
     /// What to search for when nothing has been typed.
     fn name(&self) -> String {
-        format!("{} {}", self.shown.now.song.artist, self.shown.now.song.title).trim().into()
+        // Fewer words find more: no guests, and nothing in brackets.
+        let (title, artist) = matching::readings(&self.shown.now.song).swap_remove(0);
+        format!("{artist} {title}").trim().into()
     }
 
     // ---- places ----
@@ -396,10 +426,32 @@ impl State {
         self.r(12., 58., 376., 66.)
     }
     fn flow_at(&self) -> Rect {
-        self.r(20., 132., 360., 389.)
+        self.r(20., 132., 360., 342.)
     }
     fn time_at(&self) -> Rect {
-        self.r(12., 526., 376., 24.)
+        self.r(12., 480., 376., 24.)
+    }
+    /// The part of it that shows how far the song is, as left and width at 100%.
+    fn time_bar(&self) -> (f32, f32) {
+        let w = if self.shown.all.len() > 5 { 52. } else { 34. };
+        (26. + w, 348. - w * 2.)
+    }
+    /// The player's buttons.
+    fn keys_at(&self) -> Rect {
+        self.r(12., 505., 376., 50.)
+    }
+    fn loud_at(&self) -> (f32, f32) {
+        (318., 62.)
+    }
+    fn help_at(&self) -> Rect {
+        self.r(100., 318., 200., 36.)
+    }
+    fn anyway_at(&self) -> Rect {
+        self.r(100., 362., 200., 36.)
+    }
+    /// Whether to offer showing this song without lyrics.
+    fn offers(&self, w: Words) -> bool {
+        self.cfg.on && !self.cfg.always && matches!(w, Words::Missing | Words::Removed | Words::Offline)
     }
     fn strip_at(&self) -> Rect {
         self.r(18., 562., 364., 60.)
@@ -419,12 +471,13 @@ impl State {
         let h = self.u(HIT);
         Rect::xywh(l.l, l.t + i as i32 * h - self.scroll.at(), l.w(), h)
     }
-    /// The card with the settings about Discord, and where its rows start.
-    fn rows(&self) -> [f32; 6] {
+    /// Where the rows of the settings start. Two of them are only for the custom status.
+    fn rows(&self) -> [f32; 8] {
         let token = 88. + ROW;
-        let pause = token + TALL * self.token_drawn;
-        let app = pause + ROW * 2. + 48.;
-        [88., token, pause, pause + ROW, app, app + ROW]
+        let title = token + TALL * self.token_drawn;
+        let pause = title + ROW * self.token_drawn;
+        let app = pause + ROW * 2. + 44.;
+        [88., token, title, pause, pause + ROW, app, app + ROW, app + ROW * 2.]
     }
 
     /// Everything on the page that can be clicked, in the order Tab visits it.
@@ -433,8 +486,24 @@ impl State {
         let row = |y: f32| self.r(18., y, 364., ROW);
         match self.page {
             Page::Now => {
-                if empty(self.shown.now.words).is_some_and(|e| !e.2.is_empty()) {
-                    o.push((self.r(130., 344., 140., 36.), Id::Help));
+                let n = &self.shown.now;
+                if empty(n.words).is_some_and(|e| !e.2.is_empty()) {
+                    o.push((self.help_at(), Id::Help));
+                }
+                if self.offers(n.words) {
+                    o.push((self.anyway_at(), Id::Anyway));
+                }
+                if !self.shown.quiet() {
+                    if n.can.seek && n.song.secs > 0. {
+                        let (x, w) = self.time_bar();
+                        o.push((self.r(x, 481., w, 22.), Id::Time));
+                    }
+                    let keys = [(n.can.back, 123., 38., Id::Previous), (n.can.toggle, 179., 42., Id::Play), (n.can.next, 239., 38., Id::Next)];
+                    o.extend(keys.into_iter().filter(|b| b.0).map(|(_, x, w, id)| (self.r(x, 530. - w / 2., w, w), id)));
+                    if n.loud.is_some() {
+                        let (x, w) = self.loud_at();
+                        o.extend([(self.r(x - 36., 515., 30., 30.), Id::Mute), (self.r(x - 4., 519., w + 8., 22.), Id::Loud)]);
+                    }
                 }
                 o.push((self.strip_at(), Id::OnOff));
             }
@@ -454,13 +523,14 @@ impl State {
                 }
             }
             Page::Settings => {
-                let [way, token, pause, title, startup, tint] = self.rows();
+                let [way, token, title, pause, always, startup, tint, words] = self.rows();
                 o.push((self.r(160., way + 8., 208., 32.), Id::Way));
                 if self.token_drawn > 0.99 {
-                    o.push((self.r(290., token + 13., 78., 32.), Id::Token));
+                    o.extend([(self.r(290., token + 13., 78., 32.), Id::Token), (row(title), Id::Title)]);
                 }
-                o.extend([(row(pause), Id::Pause), (row(title), Id::Title), (row(startup), Id::Startup), (row(tint), Id::Tint)]);
-                o.extend([(self.r(212., 590., 92., 32.), Id::Site), (self.r(312., 590., 70., 32.), Id::Code)]);
+                o.extend([(row(pause), Id::Pause), (row(always), Id::Always), (row(startup), Id::Startup), (row(tint), Id::Tint)]);
+                o.push((self.r(18., words, 364., TALL), Id::Words));
+                o.extend([(self.r(182., 590., 98., 32.), Id::Code), (self.r(288., 590., 94., 32.), Id::Donate)]);
             }
         }
         if self.page != Page::Now {
@@ -502,7 +572,7 @@ impl State {
             self.swap = if self.moves() { Anim::play(0., 1., now, 0.32) } else { Anim::still(1.) };
             self.swapped = self.swap.at(now);
             self.gone = Some(old).filter(|_| self.moves());
-            let parts = [self.song_at(), self.flow_at(), self.time_at(), self.strip_at()];
+            let parts = [self.song_at(), self.flow_at(), self.time_at(), self.keys_at(), self.strip_at()];
             self.card.f.touch(parts);
             if self.page == Page::Find {
                 self.card.f.stale();
@@ -514,7 +584,11 @@ impl State {
             if (&old.how, &old.line, old.live) != (&self.shown.how, &self.shown.line, self.shown.live) {
                 self.card.f.touch([self.strip_at()]);
             }
+            if (old.now.can, old.now.loud) != (self.shown.now.can, self.shown.now.loud) {
+                self.card.f.touch([self.time_at(), self.keys_at()]);
+            }
         }
+        self.beat.go(self.shown.now.clock.playing as u8 as f32, now, if self.moves() { 0.22 } else { 0. });
         if other_cover || cfg.tint != self.tint {
             self.tint = cfg.tint;
             let next = self.empty_card();
@@ -524,9 +598,15 @@ impl State {
             self.back_t = if self.moves() { Anim::play(0., 1., now, 0.7) } else { Anim::still(1.) };
         }
         if cfg != self.cfg {
+            if cfg.words != self.cfg.words {
+                self.flow.set_by_word(cfg.words);
+            }
             self.cfg = cfg;
+            self.card.f.touch([self.flow_at()]);
             let c = &self.cfg;
-            for (id, on) in [(Id::OnOff, c.on), (Id::Pause, c.clear_on_pause), (Id::Title, c.title), (Id::Tint, c.tint)] {
+            for (id, on) in [
+                (Id::OnOff, c.on), (Id::Pause, c.clear_on_pause), (Id::Title, c.title), (Id::Always, c.always), (Id::Tint, c.tint), (Id::Words, c.words),
+            ] {
                 self.turn(id, on);
             }
             let (to, secs) = (self.cfg.status as u8 as f32, if self.motion { 0.36 } else { 0. });
@@ -657,14 +737,22 @@ impl State {
         }
         let on_now = self.page == Page::Now;
         let moves = self.moves();
-        let flows = self.flow.step(now, moves) | self.old_flow.as_mut().is_some_and(|f| f.step(now, moves));
+        self.flow.song = self.moment();
+        let flows = self.flow.step(now, moves).or(&self.old_flow.as_mut().map_or(Rect::default(), |f| f.step(now, moves)));
         self.flow.prepare();
         if self.old_flow.as_ref().is_some_and(|f| !f.moving()) {
             self.old_flow = None;
         }
         let mut parts = vec![];
-        if flows && on_now {
-            parts.push(self.flow_at());
+        if on_now && !flows.empty() {
+            parts.push(flows);
+        }
+        let beat = self.beat.at(now);
+        if beat != self.beat_drawn {
+            self.beat_drawn = beat;
+            if on_now {
+                parts.push(self.keys_at());
+            }
         }
         let swapped = self.swap.at(now);
         if swapped != self.swapped {
@@ -712,7 +800,7 @@ impl State {
             self.fresh_slide();
         }
         let on = self.hover.and_then(|h| items.iter().find(|i| i.1 == h));
-        self.glow.aim(on.map(|(r, id)| (*r, matches!(id, Id::Back | Id::Find | Id::Settings | Id::Close | Id::Hit(_)))), 15. * self.card.k, self.motion);
+        self.glow.aim(on.map(|(r, id)| (*r, matches!(id, Id::Back | Id::Find | Id::Settings | Id::Close | Id::Hit(_) | Id::Previous | Id::Next | Id::Mute))), 15. * self.card.k, self.motion);
         let rects: Vec<Rect> = items.iter().map(|i| i.0).collect();
         parts.extend(self.glow.step(now, &rects));
         self.card.f.touch(parts);
@@ -725,7 +813,7 @@ impl State {
 
     fn moving(&self) -> bool {
         let now = ui::now();
-        let on_now = self.page == Page::Now && (self.flow.moving() || self.old_flow.is_some() || self.swap.busy(now));
+        let on_now = self.page == Page::Now && (self.flow.moving() || self.old_flow.is_some() || self.swap.busy(now) || self.beat.busy(now));
         on_now
             || self.slide.is_some()
             || !Rc::ptr_eq(&self.back_from, &self.back_to)
@@ -843,25 +931,11 @@ impl State {
             sheet.part(self.flow_at(), songs);
         }
 
+        if !self.shown.quiet() {
+            sheet.part(self.time_at(), |c| self.time(c));
+            sheet.part(self.keys_at(), |c| self.keys(c));
+        }
         let s = &self.shown;
-        sheet.part(self.time_at(), |c| {
-            if s.quiet() {
-                return;
-            }
-            let y = 529.;
-            let w = if s.all.len() > 5 { 52. } else { 34. };
-            c.label(&s.at, self.r(20., y, w, 18.), 11.5 * k, false, SOFT, Align::Left);
-            if !s.all.is_empty() {
-                c.label(&s.all, self.r(380. - w, y, w, 18.), 11.5 * k, false, SOFT, Align::Right);
-                let bar = self.r(20. + w + 6., y + 7., 360. - w * 2. - 12., 4.);
-                c.round(bar, 2. * k, 0x24FF_FFFF, 0);
-                let full = (bar.l as f32, bar.t as f32, bar.w() as f32 * s.part.clamp(0., 1.), bar.h() as f32);
-                if full.2 > 0.5 {
-                    c.round_at(full, 2. * k, WHITE);
-                }
-            }
-        });
-
         let strip = self.strip_at();
         sheet.part(strip.grow(self.u(4.)), |c| {
             self.panel(c, strip);
@@ -870,6 +944,133 @@ impl State {
             self.switch_at(c, Id::OnOff, 592.);
             self.ring(c, Id::OnOff, strip, 11.);
         });
+    }
+
+    /// How much the mouse is on something, or has hold of it.
+    fn lit(&self, id: Id) -> f32 {
+        if self.held.is_some_and(|h| h.0 == id) {
+            return 1.;
+        }
+        self.items().iter().find(|i| i.1 == id).map_or(0., |i| self.glow.level(i.0))
+    }
+
+    /// A bar that is filled up to `part`. It opens up and shows a knob under the mouse.
+    fn slider(&self, c: &Canvas, (x, w): (f32, f32), y: f32, part: f32, hot: f32) {
+        let k = self.card.k;
+        let (l, w, h) = (self.u(x) as f32, self.u(w) as f32, (4. + 2. * hot) * k);
+        let top = y * k - h / 2.;
+        // At rest it lies on whole pixels.
+        let top = top + (top.round() - top) * (1. - hot);
+        let full = w * part.clamp(0., 1.);
+        c.round_at((l, top, w, h), h / 2., ui::mix(0x24FF_FFFF, 0x33FF_FFFF, hot));
+        if full > 0.5 {
+            c.round_at((l, top, full.max(h.min(w)), h), h / 2., WHITE);
+        }
+        if hot > 0. {
+            let (x, y) = (l + full, top + h / 2.);
+            c.dot(x, y + 0.8 * k, 6.5 * k * hot, 0x4D00_0000);
+            c.dot(x, y, 6. * k * hot, 0xFFFF_FFFF);
+        }
+    }
+
+    fn time(&self, c: &Canvas) {
+        let (s, k, (x, w)) = (&self.shown, self.card.k, self.time_bar());
+        let held = self.held.filter(|h| h.0 == Id::Time).map(|h| h.1);
+        let hot = self.lit(Id::Time);
+        let color = ui::mix(SOFT, 0xFFFF_FFFF, hot);
+        let at = held.map(|p| clock_text(p as f64 * s.now.song.secs * 1000.));
+        c.label(at.as_ref().unwrap_or(&s.at), self.r(20., 483., x - 26., 18.), 11.5 * k, false, color, Align::Left);
+        if !s.all.is_empty() {
+            c.label(&s.all, self.r(x + w + 6., 483., x - 26., 18.), 11.5 * k, false, SOFT, Align::Right);
+            self.slider(c, (x, w), 492., held.unwrap_or(s.part), hot);
+        }
+        for (r, id) in self.items().into_iter().filter(|i| i.1 == Id::Time) {
+            self.ring(c, id, r, 8.);
+        }
+    }
+
+    fn keys(&self, c: &Canvas) {
+        let k = self.card.k;
+        self.glow.draw(c, self.keys_at(), 10. * k);
+        for (r, id) in self.items() {
+            let hot = self.glow.level(r);
+            let (mx, my) = ((r.l + r.r) as f32 / 2., (r.t + r.b) as f32 / 2.);
+            let press = if self.down == Some(id) { 0.92 } else { 1. };
+            let icon = |i: Icon, size: f32, color: u32| {
+                let n = size * k * press;
+                c.icon(i, mx - n / 2., my - n / 2., n, color);
+            };
+            match id {
+                Id::Play => {
+                    let radius = r.w() as f32 / 2. * press;
+                    c.dot(mx, my + 1.5 * k, radius, 0x4000_0000);
+                    c.dot(mx, my, radius, ui::mix(0xFFE9_E9ED, 0xFFFF_FFFF, hot));
+                    // One shrinks away while the other grows in its place.
+                    let t = self.beat_drawn;
+                    for (i, a) in [(Icon::Play, 1. - t), (Icon::Pause, t)] {
+                        let a = ((a - 0.3) / 0.7).max(0.);
+                        if a > 0. {
+                            icon(i, 21. * (0.6 + 0.4 * a), ui::fade(ui::INK, a));
+                        }
+                    }
+                    self.ring(c, id, r, 21.);
+                }
+                Id::Previous | Id::Next => {
+                    icon(if id == Id::Next { Icon::Next } else { Icon::Previous }, 21., ui::mix(0xE0FF_FFFF, 0xFFFF_FFFF, hot));
+                    self.ring(c, id, r, 10.);
+                }
+                Id::Mute => {
+                    let i = match self.loud() {
+                        v if v < 0.005 => Icon::Quiet,
+                        v if v < 0.5 => Icon::Low,
+                        _ => Icon::Loud,
+                    };
+                    icon(i, 19., ui::mix(SOFT, 0xFFFF_FFFF, hot));
+                    self.ring(c, id, r, 9.);
+                }
+                Id::Loud => {
+                    self.slider(c, self.loud_at(), 530., self.loud(), self.lit(id));
+                    self.ring(c, id, r, 8.);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn loud(&self) -> f32 {
+        self.held.filter(|h| h.0 == Id::Loud).map(|h| h.1).or(self.shown.now.loud).unwrap_or(0.)
+    }
+
+    /// Where the mouse has a slider now, from 0 to 1.
+    fn slid(&self, id: Id, x: i32) -> f32 {
+        let (l, w) = if id == Id::Time { self.time_bar() } else { self.loud_at() };
+        ((x as f32 / self.card.k - l) / w).clamp(0., 1.)
+    }
+
+    /// Takes hold of a slider, or moves it along.
+    fn hold(&mut self, id: Id, x: i32) -> After {
+        let v = self.slid(id, x);
+        self.held = Some((id, v));
+        self.card.f.touch([self.time_at(), self.keys_at()]);
+        // The song only jumps once it is let go, but loudness should be heard.
+        if id == Id::Loud { after(move || app::set_loud(v)) } else { None }
+    }
+
+    /// Moves a slider by a little, with a key or the wheel.
+    fn nudge(&self, id: Id, up: bool) -> After {
+        let by = if up { 1. } else { -1. };
+        let n = &self.shown.now;
+        match id {
+            Id::Time if n.can.seek => {
+                let to = app::position(n) + by * 5000.;
+                after(move || app::seek(to))
+            }
+            Id::Loud | Id::Mute if n.loud.is_some() => {
+                let to = self.loud() + by as f32 * 0.05;
+                after(move || app::set_loud(to))
+            }
+            _ => None,
+        }
     }
 
     /// The song's name and cover, and a word about missing lyrics.
@@ -899,15 +1100,17 @@ impl State {
         }
         if let Some((title, about, button)) = empty(s.now.words) {
             // Quiet has the whole window to itself, so it sits a little higher.
-            let y = if s.quiet() { 252. } else { 264. };
+            let y = if s.quiet() { 252. } else { 238. };
             c.label(title, self.r(20., y, 360., 32.), 21. * k, true, ui::fade(WHITE, a), Align::Center);
             c.paragraph(about, self.r(60., y + 37., 280., 40.), 13. * k, false, ui::fade(SOFT, a), Align::Center);
-            if !button.is_empty() && self.gone.as_ref().is_none_or(|g| !std::ptr::eq(g, s)) {
-                let r = self.r(130., 344., 140., 36.);
-                card::big_button(c, button, r, true, self.glow.level(r), self.down == Some(Id::Help), k * 0.95);
-                if self.focus == Some(Id::Help) {
-                    card::focus_ring(c, r, 12. * k, k);
-                }
+            let old = self.gone.as_ref().is_some_and(|g| std::ptr::eq(g, s));
+            let both = [
+                (Id::Help, button, self.help_at(), true, !button.is_empty()),
+                (Id::Anyway, "Show on Discord anyway", self.anyway_at(), false, self.offers(s.now.words)),
+            ];
+            for (id, text, r, main, _) in both.into_iter().filter(|b| b.4 && !old) {
+                card::big_button(c, text, r, main, self.glow.level(r), self.down == Some(id), k * 0.95);
+                self.ring(c, id, r, 12.);
             }
         }
     }
@@ -958,7 +1161,7 @@ impl State {
                         let line = |x: f32, y: f32, right: f32, h: f32| Rect::new(r.l + self.u(x), r.t + self.u(y), r.r - self.u(right), r.t + self.u(y + h));
                         c.label(&f.title, line(14., 8., 122., 20.), 13.5 * k, false, ui::fade(WHITE, dim), Align::Left);
                         c.label(&f.artist, line(14., 27., 122., 18.), 12. * k, false, ui::fade(SOFT, dim), Align::Left);
-                        let times = if f.synced.is_some() { "Synced" } else { "No times" };
+                        let times = if f.words.is_some() { "By word" } else if f.synced.is_some() { "Synced" } else { "No times" };
                         c.label(times, line(200., 0., 62., HIT), 12. * k, false, ui::fade(SOFT, dim), Align::Right);
                         if f.secs > 0. {
                             c.label(&clock_text(f.secs * 1000.), line(200., 0., 18., HIT), 12. * k, false, ui::fade(SOFT, dim), Align::Right);
@@ -996,12 +1199,20 @@ impl State {
 
     fn settings_page(&self, c: &Canvas) {
         let k = self.card.k;
-        let [way, token, pause, title, startup, tint] = self.rows();
-        let rule = |y: f32, a: f32| c.fill(Rect::xywh(self.u(32.), self.u(y), self.u(336.), 1), ui::fade(0x12FF_FFFF, a));
+        let [way, token, title, pause, always, startup, tint, words] = self.rows();
+        let rule = |y: f32| c.fill(Rect::xywh(self.u(32.), self.u(y), self.u(336.), 1), 0x12FF_FFFF);
         let head = |s: &str, y: f32| c.label(s, self.r(22., y, 300., 20.), 13. * k, true, SOFT, Align::Left);
+        let flip = |id: Id, y: f32, h: f32, name: &str, about: &str| {
+            if y != startup {
+                rule(y);
+            }
+            self.row(c, y, h, name, about);
+            self.switch_at(c, id, y + h / 2.);
+            self.ring(c, id, self.r(18., y, 364., h), 9.);
+        };
 
         head("Discord", way - 28.);
-        self.panel(c, self.r(18., way, 364., title + ROW - way));
+        self.panel(c, self.r(18., way, 364., always + ROW - way));
         self.row(c, way, ROW, "Show as", "");
         let track = self.r(160., way + 8., 208., 32.);
         c.round(track, 10. * k, 0xFF16_171A, 0x12FF_FFFF);
@@ -1011,35 +1222,36 @@ impl State {
         ui::tabs(c, [half(0.), half(101.)], ["Activity", "Custom status"], (self.way_drawn, pull), 8. * k, 12.5 * k, k);
         self.ring(c, Id::Way, track, 7.);
 
-        let a = ((self.token_drawn - 0.5) * 2.).clamp(0., 1.);
         if self.token_drawn > 0. {
-            rule(token, a);
-            let saved = !self.cfg.token.is_empty();
-            let name = if saved { "Discord token, encrypted" } else { "Discord token" };
-            c.label(name, self.r(32., token + 9., 250., 21.), 13.5 * k, false, ui::fade(WHITE, a), Align::Left);
-            c.label("Can get your account banned", self.r(32., token + 29., 250., 18.), 12. * k, false, ui::fade(0xFFFF_B86B, a), Align::Left);
-            self.small_button(c, Id::Token, if saved { "Remove" } else { "Paste" });
+            // The rows below uncover these two as they move down.
+            c.inside(self.r(18., token, 364., pause - token), || {
+                rule(token);
+                let saved = !self.cfg.token.is_empty();
+                c.label(if saved { "Discord token, encrypted" } else { "Discord token" }, self.r(32., token + 9., 250., 21.), 13.5 * k, false, WHITE, Align::Left);
+                c.label("Can get your account banned", self.r(32., token + 29., 250., 18.), 12. * k, false, 0xFFFF_B86B, Align::Left);
+                self.small_button(c, Id::Token, if saved { "Remove" } else { "Paste" });
+                flip(Id::Title, title.max(token + TALL), ROW, "Song title before each line", "");
+            });
         }
-        for (id, y, name) in [(Id::Pause, pause, "Clear when paused"), (Id::Title, title, "Song title before each line")] {
-            rule(y, 1.);
-            self.row(c, y, ROW, name, "");
-            self.switch_at(c, id, y + ROW / 2.);
-            self.ring(c, id, self.r(18., y, 364., ROW), 9.);
-        }
+        flip(Id::Pause, pause, ROW, "Clear when paused", "");
+        flip(Id::Always, always, ROW, "Show songs without lyrics", "");
 
         head("App", startup - 28.);
-        self.panel(c, self.r(18., startup, 364., ROW * 2.));
-        rule(tint, 1.);
-        for (id, y, name) in [(Id::Startup, startup, "Start with Windows"), (Id::Tint, tint, "Colour from the cover")] {
-            self.row(c, y, ROW, name, "");
-            self.switch_at(c, id, y + ROW / 2.);
-            self.ring(c, id, self.r(18., y, 364., ROW), 9.);
-        }
+        self.panel(c, self.r(18., startup, 364., ROW * 2. + TALL));
+        flip(Id::Startup, startup, ROW, "Start with Windows", "");
+        flip(Id::Tint, tint, ROW, "Colour from the cover", "");
+        flip(Id::Words, words, TALL, "Word by word", "Exact for some songs, a good guess for others");
+        let beta = Rect::xywh(self.u(38.) + gfx::width("Word by word", 13.5 * k, false).ceil() as i32, self.u(words + 12.), self.u(36.), self.u(17.));
+        c.round(beta, 5. * k, 0x1FFF_FFFF, 0);
+        c.label("Beta", beta, 11. * k, true, WHITE, Align::Center);
 
-        let made = concat!("Version ", env!("CARGO_PKG_VERSION"), " by Kh8da");
-        c.label(made, self.r(22., 590., 184., 32.), 13. * k, false, SOFT, Align::Left);
-        self.small_button(c, Id::Site, "kh8da.com");
-        self.small_button(c, Id::Code, "GitHub");
+        c.label("Made by Kh8da", self.r(22., 588., 170., 20.), 13.5 * k, true, WHITE, Align::Left);
+        c.label(concat!("Version ", env!("CARGO_PKG_VERSION")), self.r(22., 606., 170., 18.), 12. * k, false, SOFT, Align::Left);
+        self.small_button(c, Id::Code, "My GitHub");
+        self.small_button(c, Id::Donate, "");
+        let r = self.r(288., 590., 94., 32.);
+        c.icon(Icon::Heart, r.l as f32 + 13. * k, r.t as f32 + 8. * k, 16. * k, WHITE);
+        c.label("Donate", Rect { l: r.l + self.u(36.), ..r }, 13. * k, false, WHITE, Align::Left);
     }
 }
 
@@ -1090,6 +1302,18 @@ fn press(s: &mut State, h: HWND, id: Id) -> After {
         Id::Close => s.card.f.leave(),
         Id::Help if s.shown.now.words == Words::Missing => s.go(Page::Find, h),
         Id::Help => return after(app::search_again),
+        Id::Anyway => return after(|| app::change(|c| c.always = true)),
+        Id::Play => return after(app::play_or_pause),
+        Id::Previous => return after(|| app::skip(false)),
+        Id::Next => return after(|| app::skip(true)),
+        Id::Mute => {
+            let v = s.loud();
+            let to = if v > 0.005 { 0. } else { s.before };
+            if v > 0.005 {
+                s.before = v;
+            }
+            return after(move || app::set_loud(to));
+        }
         Id::OnOff => {
             let on = toggled(s, id);
             return after(move || app::change(|c| c.on = on));
@@ -1101,6 +1325,14 @@ fn press(s: &mut State, h: HWND, id: Id) -> After {
         Id::Title => {
             let on = toggled(s, id);
             return after(move || app::change(|c| c.title = on));
+        }
+        Id::Always => {
+            let on = toggled(s, id);
+            return after(move || app::change(|c| c.always = on));
+        }
+        Id::Words => {
+            let on = toggled(s, id);
+            return after(move || app::change(|c| c.words = on));
         }
         Id::Tint => {
             let on = toggled(s, id);
@@ -1135,9 +1367,9 @@ fn press(s: &mut State, h: HWND, id: Id) -> After {
             })
         }
         Id::Remove => return after(app::remove_lyrics),
-        Id::Site => return after(app::site),
-        Id::Code => return after(|| app::browse(setup::SITE)),
-        Id::Field | Id::Bar => {}
+        Id::Code => return after(|| app::browse(setup::MAKER)),
+        Id::Donate => return after(|| app::browse(setup::DONATE)),
+        Id::Field | Id::Bar | Id::Time | Id::Loud => {}
     }
     None
 }
@@ -1189,11 +1421,7 @@ fn entries(s: &State, p: (i32, i32)) -> Vec<Entry> {
         }
         (Page::Find, Some(Id::Hit(i))) => {
             if let Some(f) = s.hits.get(i).cloned() {
-                let words = match (&f.synced, &f.plain) {
-                    (Some(s), _) => all_lines(&crate::lrc::read(s)),
-                    (_, Some(p)) => all_lines(&crate::lrc::plain(p)),
-                    _ => String::new(),
-                };
+                let words = all_lines(&f.lines());
                 let name = format!("{} {}", f.artist, f.title);
                 if !s.shown.quiet() {
                     v.push(Entry::new(Icon::Check, "Use for this song", move || {
@@ -1223,6 +1451,10 @@ fn entries(s: &State, p: (i32, i32)) -> Vec<Entry> {
         }
         (Page::Now, _) if n.words == Words::Here && s.flow_at().has(p) => {
             if let Some(i) = s.flow.line_at(p) {
+                let at = n.lines[i].at as f64;
+                if n.can.seek {
+                    v.push(Entry::new(Icon::Play, "Play from here", move || app::seek(at)));
+                }
                 v.push(copy("Copy line", n.lines[i].text.clone()));
             }
             v.push(copy("Copy all lyrics", all_lines(&n.lines)));
@@ -1232,7 +1464,16 @@ fn entries(s: &State, p: (i32, i32)) -> Vec<Entry> {
         }
         _ => {}
     }
-    v.push(app::switch_entry());
+    if s.page == Page::Now && n.can.toggle {
+        v.push(app::play_entry());
+        if n.can.next {
+            v.push(Entry::new(Icon::Next, "Next song", || app::skip(true)));
+        }
+        if n.can.back {
+            v.push(Entry::new(Icon::Previous, "Previous song", || app::skip(false)));
+        }
+    }
+    v.push(app::switch_entry().split());
     if s.page != Page::Find {
         v.push(Entry::new(Icon::Find, "Find lyrics", || open(Page::Find)).split());
     }
@@ -1313,7 +1554,10 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
         }
         WM_TIMER => {
             match w {
-                TIME if s.shown.time() => s.card.f.touch([s.time_at()]),
+                TIME if s.shown.time() => {
+                    s.hidden = !win::in_sight(h, s.card.f.rect);
+                    s.card.f.touch([s.time_at()]);
+                }
                 BLINK => {
                     let t = GetCaretBlinkTime().max(100) as f64 / 1000.;
                     s.caret = ((ui::now() - s.field.since) / t + 0.1) as i64 % 2 == 0;
@@ -1329,6 +1573,14 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             s.hidden = false;
             let p = s.card.f.local(l);
             win::watch_leave(h);
+            if let Some((id, _)) = s.held {
+                let then = s.hold(id, p.0);
+                s.card.f.ask(h);
+                if let Some(f) = then {
+                    f();
+                }
+                return 0;
+            }
             if s.down == Some(Id::Field) {
                 s.field.drag_to(p.0);
                 s.caret = true;
@@ -1358,6 +1610,12 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
         }
         WM_MOUSEWHEEL => {
             let turn = (w >> 16) as i16 as f32 / 120.;
+            if let Some(id @ (Id::Loud | Id::Mute)) = s.hover {
+                if let Some(f) = s.nudge(id, turn > 0.) {
+                    f();
+                }
+                return 0;
+            }
             match s.page {
                 Page::Now if !s.flow.is_empty() => {
                     s.flow.look(-turn * 96. * s.card.k, ui::now());
@@ -1387,6 +1645,10 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                     s.scroll.grab(p.1, s.bar_at(), s.card.k);
                     SetCapture(h);
                 }
+                Some(id @ (Id::Time | Id::Loud)) => {
+                    SetCapture(h);
+                    then = s.hold(id, p.0);
+                }
                 _ => {}
             }
             s.timers(h);
@@ -1398,7 +1660,14 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                 s.scroll.near(on == Some(Id::Bar));
             }
             let down = s.down.take();
-            if matches!(down, Some(Id::Field | Id::Bar)) {
+            if let Some((id, v)) = s.held.take() {
+                ReleaseCapture();
+                s.hover = on;
+                if id == Id::Time {
+                    let to = v as f64 * s.shown.now.song.secs * 1000.;
+                    then = after(move || app::seek(to));
+                }
+            } else if matches!(down, Some(Id::Field | Id::Bar)) {
                 ReleaseCapture();
             } else if let Some(id) = down.filter(|d| on == Some(*d)) {
                 then = press(s, h, id);
@@ -1406,7 +1675,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
         }
         WM_CAPTURECHANGED => {
             s.scroll.let_go();
-            s.down = None;
+            (s.down, s.held) = (None, None);
         }
         WM_CHAR if s.focus == Some(Id::Field) => {
             if s.field.char(w as u16) == Did::Nothing {
@@ -1443,6 +1712,9 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                 VK_UP | VK_DOWN if s.page == Page::Now => {
                     s.flow.look(if vk == VK_UP { -48. } else { 48. } * s.card.k, ui::now());
                 }
+                VK_LEFT | VK_RIGHT if s.page == Page::Now => {
+                    then = s.nudge(s.focus.filter(|f| *f == Id::Loud).unwrap_or(Id::Time), vk == VK_RIGHT);
+                }
                 VK_LEFT | VK_RIGHT if s.focus == Some(Id::Way) && !again => then = press(s, h, Id::Way),
                 // Holding any of these down counts once.
                 _ if again => return 0,
@@ -1450,7 +1722,9 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
                 VK_ESCAPE => s.go(Page::Now, h),
                 VK_RETURN if in_field => s.search(),
                 VK_RETURN | VK_SPACE if !in_field => {
-                    let Some(id) = s.focus else { return 0 };
+                    let play = Id::Play;
+                    let free = vk == VK_SPACE && s.page == Page::Now && s.shown.now.can.toggle;
+                    let Some(id) = s.focus.or(free.then_some(play)) else { return 0 };
                     then = press(s, h, id);
                 }
                 _ if win::held(VK_CONTROL) && vk == b'F' as u16 => s.go(Page::Find, h),
@@ -1494,7 +1768,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{clock::{Clock, Report}, lrc, matching::Song, pixels};
+    use crate::{clock::{Clock, Report}, lrc, matching::Song, media, pixels};
 
     /// A made-up cover: a low sun over water.
     fn cover(warm: bool) -> Rc<Image> {
@@ -1517,13 +1791,14 @@ mod tests {
     fn song(persian: bool) -> Now {
         let en = "The harbour lights went out before the rain\nI kept your number written on my hand\n♪\nSo I hung paper lanterns by the pier, one for every year\nAnd the water learned to carry them alone\nTell the morning I will be there soon\nTell the tide it never took my shoes";
         let fa = "چراغ بندر پیش از باران خاموش شد\nنامت را کف دستم نوشته بودم\n♪\nپس کنار آب فانوس کاغذی آویختم، یکی برای هر سال\nو آب یاد گرفت آن‌ها را تنها ببرد\nبه صبح بگو زود می‌رسم\nبه موج بگو کفشم را نبرد";
-        let lines: Vec<Line> = (if persian { fa } else { en }).lines().enumerate().map(|(i, t)| Line { at: 10_000 + i as u32 * 6000, text: t.into() }).collect();
+        let lines: Vec<Line> = (if persian { fa } else { en }).lines().enumerate().map(|(i, t)| Line { at: 10_000 + i as u32 * 6000, text: t.into(), ..Default::default() }).collect();
         let (title, artist) = if persian { ("فانوس‌های کاغذی", "نورا وال") } else { ("Paper Lanterns", "Nora Vale") };
         let mut clock = Clock::default();
         clock.restart(Report { at: 30_000., age: 0., playing: false, rate: 1., stamp: 1 }, ui::now() * 1000., true);
         Now {
             song: Song { title: title.into(), artist: artist.into(), secs: 208., ..Default::default() },
-            turn: 1 + persian as u32, cover: Some(cover(!persian)), web_cover: None, clock, words: Words::Here,
+            turn: 1 + persian as u32, cover: Some(cover(!persian)), web_cover: None, clock, piece: None,
+            can: media::Can { toggle: true, next: true, back: true, seek: true }, loud: Some(0.6), words: Words::Here,
             on: lrc::at(&lines, 30_000.), lines: Rc::new(lines), discord: None,
         }
     }
@@ -1593,6 +1868,17 @@ mod tests {
             s.set_hits(Ok(found(12)));
             s.hover = Some(Id::Hit(1));
             save(&mut s, &format!("find-{k}"));
+        }
+        for (persian, name) in [(false, "words"), (true, "words-fa")] {
+            let mut n = song(persian);
+            let mut lines = n.lines.to_vec();
+            crate::words::guess(&mut lines, 208_000);
+            n.lines = lines.into();
+            let mut s = window(&n, 1.5);
+            s.take(shown(&n), config::Config { words: true, ..Default::default() });
+            s.beat = Anim::still(1.);
+            s.held = Some((Id::Time, 0.4));
+            save(&mut s, name);
         }
         let mut s = window(&song(true), 1.);
         save(&mut s, "now-fa");

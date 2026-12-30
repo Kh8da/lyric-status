@@ -1,10 +1,12 @@
 //! Reading lyrics, with or without times, and finding the line for a moment.
 
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, Default)]
 pub struct Line {
     /// Milliseconds from the start of the song.
     pub at: u32,
     pub text: String,
+    /// How far into `text` the singing has got at some moments, where that is known.
+    pub marks: Vec<(u32, usize)>,
 }
 
 /// Stands for a stretch without words.
@@ -24,16 +26,29 @@ fn stamp(s: &str) -> Option<u32> {
     Some((m.parse::<u32>().ok()? * 60 + sec.parse::<u32>().ok()?) * 1000 + frac)
 }
 
-/// Takes `<00:12.34>` word times out of a line.
-fn without_word_times(s: &str) -> String {
-    let (mut o, mut rest) = (String::new(), s);
-    while let Some(i) = rest.find('<') {
-        let end = rest[i..].find('>').filter(|n| stamp(&rest[i + 1..i + n]).is_some());
-        let n = end.map_or(1, |n| n + 1);
-        o.push_str(&rest[..if end.is_some() { i } else { i + 1 }]);
-        rest = &rest[i + n..];
+/// A line with single spaces, and the `<00:12.34>` word times taken out of it.
+fn words(s: &str) -> (String, Vec<(u32, usize)>) {
+    let (mut o, mut marks, mut rest, mut gap) = (String::new(), vec![], s, false);
+    while let Some(c) = rest.chars().next() {
+        let tag = rest.strip_prefix('<').and_then(|r| r.split_once('>')).and_then(|(t, after)| Some((stamp(t)?, after)));
+        if (tag.is_some() || !c.is_whitespace()) && std::mem::take(&mut gap) && !o.is_empty() && !o.ends_with(' ') {
+            o.push(' ');
+        }
+        if let Some((t, after)) = tag {
+            marks.push((t, o.len()));
+            rest = after;
+            continue;
+        }
+        if c.is_whitespace() {
+            gap = true;
+        } else {
+            o.push(c);
+        }
+        rest = &rest[c.len_utf8()..];
     }
-    o + rest
+    o.truncate(o.trim_end().len());
+    marks.iter_mut().for_each(|m| m.1 = m.1.min(o.len()));
+    (o, marks)
 }
 
 /// Lines with times, in order. Empty when the text has none.
@@ -60,12 +75,22 @@ pub fn synced(text: &str) -> Vec<Line> {
         if times.is_empty() {
             continue;
         }
-        let words = without_word_times(rest).split_whitespace().collect::<Vec<_>>().join(" ");
-        let words = if words.is_empty() { BREAK.to_string() } else { words };
-        out.extend(times.into_iter().map(|at| Line { at, text: words.clone() }));
+        let (mut words, mut marks) = words(rest);
+        if words.is_empty() {
+            words = BREAK.into();
+        }
+        // Word times are only right for one of several lines.
+        if times.len() > 1 || words == BREAK || !crate::words::sound(&marks) {
+            marks.clear();
+        }
+        out.extend(times.into_iter().map(|at| Line { at, text: words.clone(), marks: marks.clone() }));
     }
     // A positive offset means the words should come sooner.
-    out.iter_mut().for_each(|l| l.at = (l.at as i64 - offset).max(0) as u32);
+    let sooner = |t: &mut u32| *t = (*t as i64 - offset).max(0) as u32;
+    out.iter_mut().for_each(|l| {
+        sooner(&mut l.at);
+        l.marks.iter_mut().for_each(|m| sooner(&mut m.0));
+    });
     out.sort_by_key(|l| l.at);
     out
 }
@@ -73,7 +98,7 @@ pub fn synced(text: &str) -> Vec<Line> {
 /// Lines without times, spread evenly.
 pub fn plain(text: &str) -> Vec<Line> {
     let words = text.trim_start_matches('\u{feff}').lines().map(str::trim).filter(|l| !l.is_empty());
-    words.enumerate().map(|(i, t)| Line { at: i as u32 * STEP, text: t.into() }).collect()
+    words.enumerate().map(|(i, t)| Line { at: i as u32 * STEP, text: t.into(), ..Default::default() }).collect()
 }
 
 /// Whatever someone pasted.
@@ -83,9 +108,14 @@ pub fn read(text: &str) -> Vec<Line> {
 }
 
 pub fn write(lines: &[Line]) -> String {
+    // Hundredths are what every player reads, thousandths keep it exact.
+    let time = |t: u32| format!("{:02}:{:02}.{:03}", t / 60_000, t / 1000 % 60, t % 1000);
     lines.iter().map(|l| {
-        // Hundredths are what every player reads, thousandths keep it exact.
-        format!("[{:02}:{:02}.{:03}] {}\r\n", l.at / 60_000, l.at / 1000 % 60, l.at % 1000, if l.text == BREAK { "" } else { &l.text })
+        let mut text = if l.text == BREAK { String::new() } else { l.text.clone() };
+        for (t, i) in l.marks.iter().rev() {
+            text.insert_str(*i, &format!("<{}>", time(*t)));
+        }
+        format!("[{}] {text}\r\n", time(l.at))
     }).collect()
 }
 

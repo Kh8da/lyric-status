@@ -28,11 +28,13 @@ mod reg;
 mod screen;
 mod secret;
 mod setup;
+mod sound;
 mod store;
 mod ui;
 mod view;
 mod win;
 mod wizard;
+mod words;
 
 use std::ptr::null;
 use windows_sys::Win32::{
