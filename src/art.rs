@@ -50,7 +50,7 @@ mod tests {
     #[test]
     #[ignore]
     fn finds_real_covers() {
-        for (title, artist, secs) in [("Blinding Lights", "The Weeknd", 200.), ("Taghdir", "Shadmehr Aghili", 0.), ("Fall", "Sajad Shahi", 0.), ("پل", "گوگوش", 0.), ("Get Lucky", "Daft Punk", 369.)] {
+        for (title, artist, secs) in [("Blinding Lights", "The Weeknd", 200.), ("Taghdir", "Shadmehr Aghili", 0.), ("Fall", "Sajad Shahi", 0.), ("پل", "گوگوش", 0.), ("Dashte Parvaneha (feat. Sogand)", "Koorosh", 244.), ("Get Lucky", "Daft Punk", 369.)] {
             println!("{title}: {:?}", find(&Song { title: title.into(), artist: artist.into(), secs, ..Default::default() }));
         }
     }

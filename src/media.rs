@@ -160,6 +160,14 @@ fn next(from: &Receiver<Poke>) -> Vec<Poke> {
     v
 }
 
+/// Apple Music gives "Artist — Album" as the artist.
+fn names(artist: &str, album: String) -> (String, String) {
+    match artist.split_once(" — ") {
+        Some((a, b)) if !a.trim().is_empty() => (a.trim().into(), if album.is_empty() { b.trim().into() } else { album }),
+        _ => (artist.into(), album),
+    }
+}
+
 fn tell_song(w: &Watched, status: Status, app: String, last: &mut Option<(Song, String, u64)>, tell: &impl Fn(News)) {
     let Ok(p) = w.0.TryGetMediaPropertiesAsync().and_then(|p| p.join()) else { return };
     let text = |s: Result<windows::core::HSTRING>| s.unwrap_or_default().to_string().trim().to_string();
@@ -168,7 +176,8 @@ fn tell_song(w: &Watched, status: Status, app: String, last: &mut Option<(Song, 
     if artist.is_empty() {
         artist = text(p.AlbumArtist());
     }
-    let song = Song { title: text(p.Title()), artist, album: text(p.AlbumTitle()), secs };
+    let (artist, album) = names(&artist, text(p.AlbumTitle()));
+    let song = Song { title: text(p.Title()), artist, album, secs };
     if song.title.is_empty() {
         if last.take().is_some() {
             tell(News::Nothing);
@@ -245,6 +254,14 @@ fn report(w: &Watched, status: Status) -> (Report, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_album_is_not_part_of_the_artist() {
+        let n = |a: &str, b: &str| names(a, b.into());
+        assert_eq!(n("Nora Vale — Harbour Lights", ""), ("Nora Vale".into(), "Harbour Lights".into()));
+        assert_eq!(n("Nora Vale — Harbour Lights", "Harbour"), ("Nora Vale".into(), "Harbour".into()));
+        assert_eq!(n("Nora-Vale", ""), ("Nora-Vale".into(), "".into()));
+    }
 
     /// Prints what the players on this PC say for a while.
     /// `cargo test hears -- --ignored --nocapture`
