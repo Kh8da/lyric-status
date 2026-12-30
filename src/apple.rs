@@ -1,10 +1,10 @@
 //! Shuffle, repeat and the timeline in Apple Music. It says no when Windows asks for
 //! these, so this uses the buttons in its window, the way a screen reader would.
 
-use crate::{media::Repeat, sound};
+use crate::{media::Repeat, sound::{self, Hush, Onset, Sound}};
 use std::{
-    sync::mpsc::{channel, Sender},
-    time::Duration,
+    sync::mpsc::{channel, Receiver, Sender},
+    time::{Duration, Instant},
 };
 use windows::{
     core::{Interface, Result},
@@ -36,7 +36,7 @@ pub struct Side {
     pub shuffle: Option<bool>,
     pub repeat: Option<Repeat>,
     pub seek: bool,
-    /// Where a jump has led to, from 0 to 1.
+    /// Where a jump has led to, in milliseconds.
     pub landed: Option<f64>,
 }
 
@@ -45,8 +45,16 @@ pub enum Ask {
     Look,
     Shuffle(bool),
     Repeat(Repeat),
-    /// To this part of the song, from 0 to 1.
-    Seek(f64),
+    Seek(Place),
+    /// The same, but nothing from before that place should be heard.
+    Start(Place),
+}
+
+/// A place in a song that is so many seconds long.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Place {
+    pub ms: f64,
+    pub secs: f64,
 }
 
 /// Does it on a thread of its own, as Apple Music may take its time. `tell` hears how
@@ -56,19 +64,64 @@ pub fn start(app: String, tell: impl Fn(Side) + Send + 'static) -> Sender<Ask> {
     std::thread::spawn(move || {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let Ok(hand) = Hand::new() else { return };
-        let mut kept = Kept::default();
-        while let Ok(mut ask) = from.recv() {
+        let (mut kept, mut next, mut usual) = (Kept::default(), None, None);
+        let mut hush: Option<Hush> = None;
+        while let Some(mut ask) = next.take().or_else(|| from.recv().ok()) {
             // Of several jumps in a row, only the last one matters.
-            while let (Ask::Seek(_), Ok(next)) = (ask, from.try_recv()) {
-                if !matches!(next, Ask::Seek(_)) {
+            while let (Ask::Seek(_) | Ask::Start(_), Ok(more)) = (ask, from.try_recv()) {
+                if !matches!(more, Ask::Seek(_) | Ask::Start(_)) {
                     tell(hand.go(&windows_of(&app), &mut kept, ask));
                 }
-                ask = next;
+                ask = more;
             }
-            tell(hand.go(&windows_of(&app), &mut kept, ask));
+            let Ask::Start(to) = ask else {
+                hush = None;
+                tell(hand.go(&windows_of(&app), &mut kept, ask));
+                continue;
+            };
+            // It only goes to whole seconds, so it starts at the one before and stays
+            // quiet until the chosen moment.
+            let whole = Place { ms: (to.ms / 1000.).floor() * 1000., ..to };
+            let lead = to.ms - whole.ms;
+            hush = if lead < 40. { None } else { hush.or_else(|| Sound::of(&app).hush()) };
+            let side = hand.go(&windows_of(&app), &mut kept, Ask::Seek(whole));
+            tell(side);
+            if let Some(h) = hush.as_ref().filter(|_| side.landed.is_some()) {
+                next = quietly(h, &from, lead, &mut usual, || tell(side));
+            }
+            if !matches!(next, Some(Ask::Start(_))) {
+                hush = None;
+            }
         }
     });
     to
+}
+
+/// Waits until the music has begun again and `lead` more milliseconds have passed.
+/// `usual` is how long it takes to begin. Something else to do ends it early.
+fn quietly(hush: &Hush, from: &Receiver<Ask>, lead: f64, usual: &mut Option<f64>, begun: impl Fn()) -> Option<Ask> {
+    let (since, mut ear, mut start) = (Instant::now(), Onset::default(), None);
+    loop {
+        std::thread::sleep(Duration::from_millis(5));
+        let t = since.elapsed().as_secs_f64() * 1000.;
+        match from.try_recv() {
+            // It is looked at after every jump anyway.
+            Ok(Ask::Look) | Err(_) => {}
+            Ok(other) => return Some(other),
+        }
+        if start.is_none() {
+            start = ear.hears(t, hush.peak());
+            if let Some(b) = start {
+                *usual = Some(usual.map_or(b, |u| (u + b) / 2.));
+                begun();
+            }
+        }
+        // A silent part of a song would keep it waiting, and then cut off what comes next.
+        let begin = start.unwrap_or(f64::MAX).min(usual.map_or(450., |u| u + 250.));
+        if t >= begin + lead || sound::enough() {
+            return None;
+        }
+    }
 }
 
 /// All top windows of the player.
@@ -250,9 +303,10 @@ impl Hand {
         kept.repeat = self.button(&all, Which::Repeat).or(kept.repeat.take());
         kept.line = all.iter().find(|e| id(e) == LINE && range(e).is_some()).cloned().or(kept.line.take());
         let mut landed = None;
-        if let (Ask::Seek(part), Some((slide, low, high))) = (ask, kept.line.as_ref().and_then(range)) {
-            let done = unsafe { slide.SetValue(low + (high - low) * part.clamp(0., 1.)).and_then(|_| slide.CurrentValue()) };
-            landed = done.ok().map(|v| (v - low) / (high - low));
+        if let (Ask::Seek(to), Some((slide, low, high))) = (ask, kept.line.as_ref().and_then(range)) {
+            let one = scale(high - low, to.secs);
+            let done = unsafe { slide.SetValue((low + to.ms / 1000. * one).clamp(low, high)).and_then(|_| slide.CurrentValue()) };
+            landed = done.ok().map(|v| (v - low) / one * 1000.);
         }
         match (ask, &kept.shuffle, &kept.repeat) {
             (Ask::Shuffle(to), Some(b), _) if mixed(b) != Some(to) => {
@@ -287,6 +341,13 @@ fn label(b: &IUIAutomationElement) -> String {
 /// Whether it can be pressed without having an on and off.
 fn pushes(b: &IUIAutomationElement) -> bool {
     unsafe { b.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }.is_ok()
+}
+
+/// How much of a timeline is one second. Its length is often not quite that of the
+/// song, and being off by a hair could lead to the second before.
+fn scale(all: f64, secs: f64) -> f64 {
+    let one = all / secs;
+    [1., 1000.].into_iter().find(|n| (one / n - 1.).abs() < 0.02).unwrap_or(one)
 }
 
 /// A timeline that can be moved, with where it starts and ends.
@@ -398,6 +459,75 @@ mod tests {
         }
     }
 
+    #[test]
+    fn whole_seconds_stay_whole() {
+        assert_eq!([scale(332.8, 333.), scale(333_000., 333.4), scale(100., 200.)], [1., 1000., 0.5]);
+    }
+
+    /// Plays a tone so soft that it can hardly be heard, stops for a moment as a player does
+    /// when it jumps, and looks at when it may be heard again.
+    /// `cargo test brings_the_sound_back -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn brings_the_sound_back_in_time() {
+        use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT};
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let rate = 48_000u32;
+        let mut pcm = vec![];
+        for i in 0..rate * 5 {
+            let t = i as f32 / rate as f32;
+            let on = !(1.0..1.2).contains(&t) && !(3.0..3.1).contains(&t);
+            pcm.extend((((if on { 60. } else { 0. }) * (t * 1300.).sin()) .round().clamp(-99., 99.) as i16).to_le_bytes());
+        }
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + pcm.len() as u32).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        for n in [16u32, 1 << 16 | 1, rate, rate * 2, 16 << 16 | 2] {
+            wav.extend(n.to_le_bytes());
+        }
+        wav.extend(b"data");
+        wav.extend((pcm.len() as u32).to_le_bytes());
+        wav.extend(pcm);
+        let file = std::env::temp_dir().join("lyric-status-test.wav");
+        std::fs::write(&file, wav).unwrap();
+        let path = windows::core::HSTRING::from(file.as_os_str());
+        assert!(unsafe { PlaySoundW(&path, None, SND_ASYNC | SND_FILENAME | SND_NODEFAULT) }.as_bool());
+        let me = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().to_string();
+        let (began, mut all) = (Instant::now(), Sound::default());
+        while all.level().is_none() && began.elapsed().as_secs() < 3 {
+            std::thread::sleep(Duration::from_millis(20));
+            all = Sound::of(&me);
+        }
+        let (to, from) = channel::<Ask>();
+        let mut usual = None;
+        // Hushed shortly before the first gap, as if the jump began then.
+        std::thread::sleep(Duration::from_millis(980).saturating_sub(began.elapsed()));
+        let hush = all.hush().expect("it plays");
+        assert!(sound::hushed() && all.level() == Some(0.));
+        let (at, begun) = (Instant::now(), std::cell::Cell::new(0));
+        assert!(quietly(&hush, &from, 300., &mut usual, || begun.set(at.elapsed().as_millis())).is_none());
+        drop(hush);
+        println!("began again after {} ms, heard after {} ms", begun.get(), at.elapsed().as_millis());
+        assert!(!sound::hushed() && all.level().unwrap() > 0.);
+        assert!((at.elapsed().as_millis() as i64 - begun.get() as i64 - 300).abs() < 40);
+        // Another click does not have to wait.
+        let hush = all.hush().unwrap();
+        to.send(Ask::Look).unwrap();
+        to.send(Ask::Shuffle(true)).unwrap();
+        let at = Instant::now();
+        assert!(matches!(quietly(&hush, &from, 900., &mut usual, || {}), Some(Ask::Shuffle(true))) && at.elapsed().as_millis() < 60);
+        drop(hush);
+        // Nor does quitting, and it is never left muted.
+        let hush = all.hush().unwrap();
+        let quit = std::thread::spawn(sound::let_speak);
+        assert!(quietly(&hush, &from, 900., &mut usual, || {}).is_none());
+        drop(hush);
+        quit.join().unwrap();
+        assert!(all.level().unwrap() > 0. && all.hush().is_none());
+        let _ = unsafe { PlaySoundW(windows::core::PCWSTR::null(), None, SND_ASYNC) };
+        let _ = std::fs::remove_file(file);
+    }
+
     /// However a button is labelled, one click is one step, and what is shown is true.
     #[test]
     fn repeat_can_always_be_turned_off() {
@@ -448,9 +578,9 @@ mod tests {
             }
             println!("minimized {minimized}, found again {}", seen && hand.bar(&[w]).is_some());
             assert_eq!(go(Ask::Look, seen), Side { shuffle: Some(false), repeat: Some(Repeat::Off), seek: true, landed: None });
-            for part in [0.2534, 0.9, 0.5] {
-                let s = go(Ask::Seek(part), seen);
-                assert!(s.seek && (s.landed.unwrap() - part).abs() < 1. / 240., "{s:?}");
+            for ms in [60_816., 216_000., 120_000.] {
+                let s = go(Ask::Seek(Place { ms, secs: 240.4 }), seen);
+                assert!(s.seek && (s.landed.unwrap() - ms).abs() < 1000., "{s:?}");
             }
             assert_eq!(go(Ask::Shuffle(true), seen).shuffle, Some(true));
             assert_eq!(go(Ask::Shuffle(true), seen).shuffle, Some(true), "it was on already");

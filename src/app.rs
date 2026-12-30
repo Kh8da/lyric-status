@@ -149,6 +149,7 @@ pub fn run(show: bool) {
         rest_soon();
         win::run_messages();
         tray(NIM_DELETE);
+        crate::sound::let_speak();
         discord::quit();
         // Last, but not left to Windows: it would end the threads this needs first.
         gfx::stop();
@@ -480,6 +481,11 @@ pub fn skip(forward: bool) {
 pub fn seek(to: f64) {
     let to = to.clamp(0., (now().song.secs * 1000. - 500.).max(0.));
     ahead(Order::Seek(to), |n| n.clock.jump(to, ms()));
+}
+
+/// Plays from a line, without anything from before it.
+pub fn play_from(at: f64) {
+    ahead(Order::Start(at), |n| n.clock.jump(at, ms()));
 }
 
 pub fn shuffle() {
@@ -819,7 +825,10 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
         WM_CLOSE => quit(),
         WM_QUERYENDSESSION => return 1,
         // Windows is about to end the program, so tidy up right here.
-        WM_ENDSESSION if w != 0 => discord::quit(),
+        WM_ENDSESSION if w != 0 => {
+            crate::sound::let_speak();
+            discord::quit();
+        }
         // Explorer restarted, so the icon has to be added again.
         m if m == TASKBAR.get() && m != 0 => tray(NIM_ADD),
         _ => return DefWindowProcW(h, msg, w, l),

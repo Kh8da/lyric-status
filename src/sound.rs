@@ -5,13 +5,14 @@ use windows::{
     core::{Interface, Result, PWSTR},
     Win32::{
         Foundation::{CloseHandle, HANDLE},
-        Media::Audio::*,
+        Media::Audio::{Endpoints::IAudioMeterInformation, *},
         System::{
             Com::{CoCreateInstance, CLSCTX_ALL},
             Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION},
         },
     },
 };
+use std::{sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst}, time::Duration};
 use windows_sys::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 
 /// Everything a player has in the volume mixer.
@@ -58,6 +59,89 @@ impl Sound {
     }
 }
 
+/// How many players are being kept quiet right now, and whether that has to end at once.
+static HUSHED: AtomicUsize = AtomicUsize::new(0);
+static ENOUGH: AtomicBool = AtomicBool::new(false);
+
+/// Keeps a player quiet for as long as this exists.
+pub struct Hush(Vec<ISimpleAudioVolume>);
+
+impl Sound {
+    /// None when it makes no sound anyway.
+    pub fn hush(&self) -> Option<Hush> {
+        // What someone has muted themselves stays that way.
+        let loud = self.0.iter().filter(|v| unsafe { v.GetMute() }.is_ok_and(|m| !m.as_bool()));
+        let all: Vec<_> = loud.filter(|_| !ENOUGH.load(SeqCst)).cloned().collect();
+        if all.is_empty() {
+            return None;
+        }
+        HUSHED.fetch_add(1, SeqCst);
+        let hush = Hush(all);
+        hush.mute(true);
+        Some(hush)
+    }
+}
+
+impl Hush {
+    fn mute(&self, on: bool) {
+        for v in &self.0 {
+            let _ = unsafe { v.SetMute(on, std::ptr::null()) };
+        }
+    }
+    /// How loud it would be right now.
+    pub fn peak(&self) -> f32 {
+        let one = |v: &ISimpleAudioVolume| unsafe { v.cast::<IAudioMeterInformation>().ok()?.GetPeakValue().ok() };
+        self.0.iter().filter_map(one).fold(0., f32::max)
+    }
+}
+
+impl Drop for Hush {
+    fn drop(&mut self) {
+        self.mute(false);
+        HUSHED.fetch_sub(1, SeqCst);
+    }
+}
+
+pub fn hushed() -> bool {
+    HUSHED.load(SeqCst) > 0
+}
+
+pub fn enough() -> bool {
+    ENOUGH.load(SeqCst)
+}
+
+/// Before the program ends: Windows would remember a player as muted.
+pub fn let_speak() {
+    ENOUGH.store(true, SeqCst);
+    for _ in 0..100 {
+        if !hushed() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Hears when the music begins again after a jump.
+#[derive(Default)]
+pub struct Onset {
+    quiet: Option<f64>,
+    gap: bool,
+}
+
+impl Onset {
+    /// Takes how loud it is at a moment, in milliseconds. Says when it began, once it has.
+    pub fn hears(&mut self, t: f64, peak: f32) -> Option<f64> {
+        if peak < 0.0004 {
+            self.gap |= t - *self.quiet.get_or_insert(t) >= 20.;
+            return None;
+        }
+        self.quiet = None;
+        // What was still on its way from before the jump does not count. Windows holds on to
+        // a peak for a tenth of a second, so a shorter gap is never seen.
+        if self.gap { Some(t) } else { (t > 250.).then_some(100.) }
+    }
+}
+
 /// What Windows calls the app a process is from, if it came from the Store, and
 /// the name of its file.
 pub fn owner(process: u32) -> Option<(String, String)> {
@@ -92,6 +176,18 @@ pub fn belongs(app: &str, id: &str, exe: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hears_the_music_begin_again() {
+        let first = |loud: &dyn Fn(f64) -> bool| {
+            let mut o = Onset::default();
+            (0..400).map(|i| i as f64 * 5.).find_map(|t| o.hears(t, if loud(t) { 0.2 } else { 0. }))
+        };
+        assert_eq!(first(&|t| !(60. ..240.).contains(&t)), Some(240.));
+        assert_eq!(first(&|t| t >= 130.), Some(130.));
+        assert_eq!(first(&|t| t != 50.), Some(100.), "a moment between two waves is no gap");
+        assert_eq!(first(&|_| false), None);
+    }
 
     #[test]
     fn finds_the_program_behind_a_player() {

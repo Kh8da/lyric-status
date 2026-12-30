@@ -1,7 +1,7 @@
 //! What is playing, from Windows' media controls. Everything here waits for
 //! Windows to speak up; nothing is asked on a schedule.
 
-use crate::{apple::{self, Ask, Side}, clock::Report, matching::Song, music::{self, Judge, Kind, Source}, pixels::Image, sound::Sound};
+use crate::{apple::{self, Ask, Place, Side}, clock::Report, matching::Song, music::{self, Judge, Kind, Source}, pixels::Image, sound::Sound};
 use std::{
     sync::{mpsc::{channel, Receiver, Sender}, Mutex},
     time::Duration,
@@ -79,6 +79,8 @@ pub enum Order {
     Back,
     /// Go to this many milliseconds into the song.
     Seek(f64),
+    /// The same, but nothing from before that should be heard.
+    Start(f64),
     Shuffle(bool),
     Repeat(Repeat),
     /// From 0 to 1.
@@ -170,7 +172,7 @@ impl Watched {
             },
             Order::Next => s.TrySkipNextAsync(),
             Order::Back => s.TrySkipPreviousAsync(),
-            Order::Seek(ms) => {
+            Order::Seek(ms) | Order::Start(ms) => {
                 let start = s.GetTimelineProperties().and_then(|t| t.StartTime()).map_or(0, |t| t.Duration);
                 s.TryChangePlaybackPositionAsync(start + (ms * TICKS) as i64)
             }
@@ -271,7 +273,16 @@ fn follow(tell: &impl Fn(News)) -> Result<()> {
                 (Poke::Do(Order::Loud(v)), _) => sound.set(*v),
                 (Poke::Do(Order::Listen), Some(w)) => {
                     sound = Sound::of(&w.0.SourceAppUserModelId().unwrap_or_default().to_string());
-                    tell(News::Loud(sound.level()));
+                    if crate::sound::hushed() {
+                        // Only quiet for a jump, which is not how loud it is.
+                        let to = to.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(1500));
+                            let _ = to.send(Poke::Do(Order::Listen));
+                        });
+                    } else {
+                        tell(News::Loud(sound.level()));
+                    }
                     if let Some(app) = &apple {
                         let to = to.clone();
                         let start = || apple::start(app.clone(), move |s| {
@@ -282,8 +293,8 @@ fn follow(tell: &impl Fn(News)) -> Result<()> {
                 }
                 (Poke::Side(s), _) => {
                     side = Side { landed: None, ..*s };
-                    if let (Some(part), Some(l)) = (s.landed, &last) {
-                        tell(News::Landed(part * l.0.secs * 1000.));
+                    if let Some(ms) = s.landed {
+                        tell(News::Landed(ms));
                     }
                 }
                 (Poke::Do(o @ (Order::Shuffle(_) | Order::Repeat(_))), Some(w)) => {
@@ -312,12 +323,14 @@ fn follow(tell: &impl Fn(News)) -> Result<()> {
                         let _ = to.send(Poke::Time);
                     });
                 }
-                (Poke::Do(Order::Seek(ms)), Some(w)) if apple.is_some() && side.seek => {
+                (Poke::Do(o @ (Order::Seek(ms) | Order::Start(ms))), Some(w)) if apple.is_some() && side.seek => {
                     let secs = last.as_ref().map_or(0., |l| l.0.secs);
                     if let Some(hand) = hand.as_ref().filter(|_| secs > 0.) {
-                        let _ = hand.send(Ask::Seek(ms / 1000. / secs));
+                        let to = Place { ms: *ms, secs };
+                        let start = matches!(o, Order::Start(_)) && w.status() == Status::Playing;
+                        let _ = hand.send(if start { Ask::Start(to) } else { Ask::Seek(to) });
                     } else {
-                        w.obey(Order::Seek(*ms));
+                        w.obey(*o);
                     }
                 }
                 // The same, but these are known at once.
