@@ -69,7 +69,7 @@ impl Clock {
     /// The player says where a jump has really taken it, as some only go to whole seconds.
     pub fn land(&mut self, ms: f64, now: f64) {
         let short = self.chosen - ms;
-        if short > 20. && short < LATE && self.really(now) - self.chosen < LATE {
+        if short.abs() > 20. && short.abs() < LATE && self.really(now) - self.chosen < LATE {
             (self.at, self.since) = (ms, now);
         }
     }
@@ -224,6 +224,10 @@ mod tests {
         c.land(62_000., 1100.);
         assert_eq!([c.at(1100.), c.at(1700.), c.at(1800.), c.at(2300.)], [62_700., 62_700., 62_700., 63_200.]);
         assert_eq!([c.until(62_700., 1100.), c.until(64_000., 1100.)], [Some(0.), Some(2000.)]);
+        // Landing a little further on counts as well.
+        c.jump(75_800., 2400.);
+        c.land(76_000., 2450.);
+        assert_eq!([c.at(2450.), c.at(2550.)], [76_000., 76_100.]);
         // Old news about an earlier jump changes nothing.
         c.jump(90_000., 3000.);
         c.land(62_000., 3050.);

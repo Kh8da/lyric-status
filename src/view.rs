@@ -1665,7 +1665,7 @@ fn press(s: &mut State, h: HWND, id: Id) -> After {
             s.flow.home();
             // Until the mouse moves again, the lines gliding past it stay dark.
             (s.stir, s.hover) = (0., None);
-            return after(move || app::play_from(at));
+            return after(move || app::seek(at));
         }
         Id::Help if s.shown.now.words == Words::Missing => s.go(Page::Find, h),
         Id::Help => return after(app::search_again),
@@ -1865,7 +1865,7 @@ fn entries(s: &State, p: (i32, i32)) -> Vec<Entry> {
             if let Some(i) = s.flow.line_at(p) {
                 let at = n.lines[i].at as f64;
                 if n.can.seek && n.words == Words::Here {
-                    v.push(Entry::new(Icon::Play, "Play from here", move || app::play_from(at)));
+                    v.push(Entry::new(Icon::Play, "Play from here", move || app::seek(at)));
                 }
                 v.push(copy("Copy line", n.lines[i].text.clone()));
             }

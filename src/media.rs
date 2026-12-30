@@ -79,8 +79,6 @@ pub enum Order {
     Back,
     /// Go to this many milliseconds into the song.
     Seek(f64),
-    /// The same, but nothing from before that should be heard.
-    Start(f64),
     Shuffle(bool),
     Repeat(Repeat),
     /// From 0 to 1.
@@ -172,7 +170,7 @@ impl Watched {
             },
             Order::Next => s.TrySkipNextAsync(),
             Order::Back => s.TrySkipPreviousAsync(),
-            Order::Seek(ms) | Order::Start(ms) => {
+            Order::Seek(ms) => {
                 let start = s.GetTimelineProperties().and_then(|t| t.StartTime()).map_or(0, |t| t.Duration);
                 s.TryChangePlaybackPositionAsync(start + (ms * TICKS) as i64)
             }
@@ -273,16 +271,7 @@ fn follow(tell: &impl Fn(News)) -> Result<()> {
                 (Poke::Do(Order::Loud(v)), _) => sound.set(*v),
                 (Poke::Do(Order::Listen), Some(w)) => {
                     sound = Sound::of(&w.0.SourceAppUserModelId().unwrap_or_default().to_string());
-                    if crate::sound::hushed() {
-                        // Only quiet for a jump, which is not how loud it is.
-                        let to = to.clone();
-                        std::thread::spawn(move || {
-                            std::thread::sleep(Duration::from_millis(1500));
-                            let _ = to.send(Poke::Do(Order::Listen));
-                        });
-                    } else {
-                        tell(News::Loud(sound.level()));
-                    }
+                    tell(News::Loud(sound.level()));
                     if let Some(app) = &apple {
                         let to = to.clone();
                         let start = || apple::start(app.clone(), move |s| {
@@ -323,14 +312,12 @@ fn follow(tell: &impl Fn(News)) -> Result<()> {
                         let _ = to.send(Poke::Time);
                     });
                 }
-                (Poke::Do(o @ (Order::Seek(ms) | Order::Start(ms))), Some(w)) if apple.is_some() && side.seek => {
+                (Poke::Do(Order::Seek(ms)), Some(w)) if apple.is_some() && side.seek => {
                     let secs = last.as_ref().map_or(0., |l| l.0.secs);
                     if let Some(hand) = hand.as_ref().filter(|_| secs > 0.) {
-                        let to = Place { ms: *ms, secs };
-                        let start = matches!(o, Order::Start(_)) && w.status() == Status::Playing;
-                        let _ = hand.send(if start { Ask::Start(to) } else { Ask::Seek(to) });
+                        let _ = hand.send(Ask::Seek(Place { ms: *ms, secs }));
                     } else {
-                        w.obey(*o);
+                        w.obey(Order::Seek(*ms));
                     }
                 }
                 // The same, but these are known at once.
