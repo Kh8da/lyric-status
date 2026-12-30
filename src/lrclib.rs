@@ -56,9 +56,9 @@ fn queries(song: &Song) -> Vec<String> {
 }
 
 /// False for things like the title of a web page with a video on it, which are
-/// nobody else's business.
+/// nobody else's business. Someone can still search for those by hand.
 pub fn worth_asking(song: &Song) -> bool {
-    !song.artist.is_empty() || matching::readings(song).len() > 1
+    !song.artist.trim().is_empty()
 }
 
 /// The right lyrics for a song, if LRCLib has them.
@@ -122,7 +122,7 @@ mod tests {
     fn web_pages_are_not_looked_up() {
         let s = |t: &str, a: &str| Song { title: t.into(), artist: a.into(), ..Default::default() };
         assert!(!worth_asking(&s("(9+) Some Site", "")));
-        assert!(worth_asking(&s("Halo", "Someone")) && worth_asking(&s("Someone - Halo", "")));
+        assert!(worth_asking(&s("Halo", "Someone")) && !worth_asking(&s("Someone - Halo", "")));
     }
 
     #[test]

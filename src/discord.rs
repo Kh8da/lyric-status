@@ -10,18 +10,14 @@ use crate::{
 use std::{
     fs::File,
     io::{Read, Write},
-    os::windows::io::AsRawHandle,
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     sync::{Condvar, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+use windows_sys::Win32::{Storage::FileSystem::SECURITY_IDENTIFICATION, System::Pipes::PeekNamedPipe};
 
 /// Lyric Status as Discord knows it, from discord.com/developers. Not a secret.
-const APP: &str = match option_env!("LYRIC_STATUS_APP") {
-    Some(id) => id,
-    None if cfg!(test) => "1",
-    None => "",
-};
+const APP: &str = "1587744280124850198";
 
 /// Tests talk to a stand-in, never to the real Discord.
 const DOOR: &str = if cfg!(test) { "lyric-status-test" } else { "discord-ipc" };
@@ -66,8 +62,6 @@ pub enum State {
     On(String),
     /// The Discord app is not running.
     Closed,
-    /// This build does not know its own name on Discord.
-    NoApp,
     NoToken,
     BadToken,
     Offline,
@@ -417,10 +411,8 @@ struct Pipe(File);
 impl Pipe {
     /// Also returns the name of the account that is signed in.
     fn open() -> Result<(Self, String), Trouble> {
-        if APP.is_empty() {
-            return Err(Trouble::Final(State::NoApp));
-        }
-        let open = |i: i32| File::options().read(true).write(true).open(format!(r"\\.\pipe\{DOOR}-{i}")).ok();
+        // Whoever is behind the door learns who is calling, and can do nothing in their name.
+        let open = |i: i32| File::options().read(true).write(true).security_qos_flags(SECURITY_IDENTIFICATION).open(format!(r"\\.\pipe\{DOOR}-{i}")).ok();
         let mut p = Pipe((0..10).find_map(open).ok_or(Trouble::Gone)?);
         p.write(0, &format!("{{\"v\":1,\"client_id\":{}}}", quote(APP)))?;
         // Discord answers within moments, or never.
@@ -531,7 +523,7 @@ mod tests {
         assert_eq!(states.recv_timeout(Duration::from_secs(6)), Ok(State::Closed));
         stand_in(tx);
         look();
-        assert_eq!(next().str("client_id"), Some("1"));
+        assert_eq!(next().str("client_id"), Some(APP));
         assert_eq!(line(&next()).as_deref(), Some("one"));
         assert!(states.iter().take(3).any(|s| s == State::On("nora".into())));
         // Said twice, sent once. What is outdated by the time it may go out is skipped.

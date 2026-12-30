@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     ptr::null,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use windows_sys::Win32::{Foundation::*, System::Threading::*, UI::WindowsAndMessaging::*};
 
@@ -260,8 +260,10 @@ pub fn uninstall_from_outside(args: &[String]) -> Option<PathBuf> {
     if !same(me.parent()?, &dir) {
         return Some(dir);
     }
-    let copy = std::env::temp_dir().join("Lyric Status uninstall.exe");
-    let started = fs::read(&me).and_then(|b| patiently(|| fs::write(&copy, &b))).and_then(|_| {
+    // In a folder of its own, where nobody else has put anything.
+    let at = std::env::temp_dir().join(format!("Lyric Status {:x}", SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos())));
+    let copy = at.join("Uninstall.exe");
+    let started = fs::create_dir(&at).and_then(|_| fs::read(&me)).and_then(|b| fs::write(&copy, &b)).and_then(|_| {
         unsafe { AllowSetForegroundWindow(u32::MAX) };
         Command::new(&copy).args(args).arg(format!("--from={}", dir.display())).current_dir(std::env::temp_dir()).spawn()
     });

@@ -219,7 +219,6 @@ fn snapshot(now: &Now) -> Shown {
     let trouble = match &now.discord {
         _ if !c.on => None,
         Some(Closed) => Some("Discord is not open on this PC"),
-        Some(NoApp) => Some("Activity is not set up in this build"),
         Some(NoToken) => Some("Add your token in Settings"),
         Some(BadToken) => Some("Your token no longer works"),
         Some(Offline) => Some("Discord could not be reached"),

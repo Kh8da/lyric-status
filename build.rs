@@ -1,7 +1,8 @@
 fn main() {
     println!("cargo:rerun-if-changed=assets");
-    // Only needed for lookups, so starting up does not wait for them.
-    for arg in ["/DELAYLOAD:winhttp.dll", "/DELAYLOAD:crypt32.dll", "/DELAYLOAD:imm32.dll", "delayimp.lib"] {
+    // The first three are only needed for lookups, so starting up does not wait for them.
+    // The last one looks for libraries in Windows' own folder and nowhere else.
+    for arg in ["/DELAYLOAD:winhttp.dll", "/DELAYLOAD:crypt32.dll", "/DELAYLOAD:imm32.dll", "delayimp.lib", "/DEPENDENTLOADFLAG:0x800"] {
         println!("cargo:rustc-link-arg-bins={arg}");
     }
     winresource::WindowsResource::new()

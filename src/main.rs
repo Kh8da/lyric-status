@@ -36,7 +36,7 @@ mod wizard;
 use std::ptr::null;
 use windows_sys::Win32::{
     Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS},
-    System::{Com::CoInitializeEx, Threading::CreateMutexW},
+    System::{Com::CoInitializeEx, LibraryLoader::*, Threading::CreateMutexW},
     UI::{HiDpi::*, WindowsAndMessaging::*},
 };
 
@@ -56,6 +56,8 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |s: &str| args.iter().any(|a| a == s);
     unsafe {
+        // Only Windows' own libraries, never one lying next to a download.
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(null(), 2); // for windows and the shell
     }
