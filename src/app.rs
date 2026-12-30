@@ -2,7 +2,7 @@
 //! passes each line on to Discord, the window and the tray.
 
 use crate::{
-    art, clip, config,
+    art::{self, Art}, clip, config,
     clock::{Clock, Report},
     discord::{self, Said, Way},
     geom::Rect,
@@ -78,7 +78,7 @@ pub struct Now {
     pub turn: u32,
     pub cover: Option<Rc<Image>>,
     /// Where the same cover is on the web, once someone has asked.
-    pub web_cover: Option<String>,
+    pub web_cover: Option<Art>,
     pub clock: Clock,
     pub words: Words,
     pub lines: Rc<Vec<Line>>,
@@ -332,7 +332,7 @@ fn wanted(n: &Now, c: &config::Config) -> Option<Said> {
     };
     let mut s = Said {
         line, lyric, title: title.clone(), artist: artist.clone(), album: n.song.album.clone(),
-        cover: n.web_cover.clone().unwrap_or_default(), ..Default::default()
+        art: n.web_cover.clone().unwrap_or_default(), ..Default::default()
     };
     if n.clock.playing {
         s.from = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64) - at as i64;
@@ -374,15 +374,18 @@ pub fn shown(n: &Now) -> (String, bool) {
 
 /// Looks for the cover on the web, once for each song.
 fn find_cover(n: &Now) {
-    NOW.with(|n| n.borrow_mut().web_cover = Some(String::new()));
+    NOW.with(|n| n.borrow_mut().web_cover = Some(Art::default()));
     let (main, turn, song) = (MAIN.get() as usize, n.turn, n.song.clone());
     COVER.store(turn, SeqCst);
     std::thread::spawn(move || {
         // Not for songs that are only skipped past.
         std::thread::sleep(Duration::from_millis(700));
         if COVER.load(SeqCst) == turn {
-            if let Some(url) = art::find(&song) {
-                send(main, WM_ART, (turn, url));
+            if let Some(art) = art::find(&song) {
+                send(main, WM_ART, (turn, art.clone()));
+                if let Some(page) = art::spotify(&song) {
+                    send(main, WM_ART, (turn, Art { page, ..art }));
+                }
             }
         }
     });
@@ -703,9 +706,9 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRES
             kept(song, by_word, r);
         }
         WM_ART => {
-            let (turn, url) = *Box::from_raw(l as *mut (u32, String));
+            let (turn, art) = *Box::from_raw(l as *mut (u32, Art));
             if NOW.with(|n| n.borrow().turn == turn) {
-                NOW.with(|n| n.borrow_mut().web_cover = Some(url));
+                NOW.with(|n| n.borrow_mut().web_cover = Some(art));
                 tell();
             }
         }

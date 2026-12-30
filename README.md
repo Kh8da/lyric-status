@@ -1,28 +1,29 @@
-# Lyric Status
+<p align="center"><img src="docs/hero.webp" width="900" alt="The Lyric Status window next to the card it puts on a Discord profile. The song is teeth by blair."></p>
 
-Lyric Status shows the lyrics of the song you are playing on your Discord profile, line by line. It's one small Windows program with its own window, and there's nothing else to install.
+<p align="center">
+Lyric Status shows the lyrics of the song you are playing on your Discord profile, line by line.<br>
+It's one small Windows program, about 1 MB, and there's nothing else to install.
+</p>
 
-## Getting started
+<p align="center">
+<a href="https://bunq.me/pouvid?description=Donate"><img src="docs/donate.webp" height="52" alt="Donate"></a>
+</p>
 
-1. Run `LyricStatusSetup.exe` and press **Install**. You don't need administrator rights.
-2. Open Discord on the same PC.
-3. Play a song.
+## Word by word
 
-The app stays in the tray. Rest the mouse on its icon to see the current line, click it to open the window, or right-click it for the menu.
+<p align="center"><img src="docs/words.webp" width="900" alt="Words lighting up in the window as they are sung"></p>
 
-It works with any player that shows up in Windows' own media controls, including Spotify, Apple Music and music in your browser. The lyrics come from [LRCLib](https://lrclib.net). If a song has none, or the wrong ones, press the magnifying glass to pick others or paste your own.
+Lines glide by with the song, and with **Word by word** on, each word lights up as it's sung. Some songs on LRCLib have exact times for every word. For the rest, the app works them out from the length of the words and the times of the lines, so expect it to be a little off here and there. This part is still in beta.
 
-You can also play, pause, skip, jump around in the song and change the player's volume from the window. Not every player allows all of that. Apple Music, for one, doesn't let other programs move the timeline.
+## Colours from the cover
 
-## Two ways to show lyrics
+<p align="center"><img src="docs/colours.webp" width="900" alt="The window in blue for teeth by blair and in dark red for Teeth (Interlude) by XXXTENTACION"></p>
 
-**Activity** is the default. Your profile gets a card with the song, the current line, the album and the cover, sent through the Discord app on your PC. It needs no password or token. Next to your name, Discord shows the line too, unless you've set a custom status.
+The window takes its colours from the cover of the song, so it looks different with every album. You can turn that off in the settings.
 
-**Custom status** puts the line in your own status text and needs your Discord token. Discord's rules forbid this kind of automation, and it can get your account banned. It's off unless you turn it on. When you pause the song or quit the app, your old status comes back.
+## Sync lyrics yourself
 
-Songs without lyrics, or whose lyrics have no times, stay off your profile. Turn on **Show songs without lyrics** in the settings if you want them there anyway. Videos and web pages that don't name an artist still stay off.
-
-## Syncing lyrics yourself
+<p align="center"><img src="docs/sync.webp" width="900" alt="’O sole mio by Enrico Caruso, first without times and then on the page for tapping along"></p>
 
 Some lyrics come without times, so the app can show them but doesn't know which line is being sung. You can add the times by tapping along:
 
@@ -34,26 +35,92 @@ Backspace takes back your last tap. If you stop halfway, your taps are kept and 
 
 The result is an ordinary `.lrc` file in the app's `lyrics` folder, and the app uses it every time you play that song.
 
-## Word by word (beta)
+## Find other lyrics, change the settings
 
-Turn this on in the settings to light up each word as it's sung. Some songs on LRCLib have exact times for every word. For the rest, the app works them out from the length of the words and the times of the lines, so expect it to be a little off here and there.
+<p align="center"><img src="docs/pages.webp" width="900" alt="The search page and the settings"></p>
 
-Discord only takes five changes every 20 seconds, so it can't follow single words. It gets long, slow lines in pieces instead.
+## Every feature
+
+**On Discord**
+
+- A card with the song, the current line, the album, the cover and a progress bar
+- The current line next to your name in the member list, unless you've set a custom status
+- Click the cover to open the song on Spotify. If no Spotify link turns up, it opens Deezer or Apple Music
+- A **Get Lyric Status** button that other people see on your card
+- Your custom status instead of the card, if you prefer (read the warning below first)
+- The song title before each line of a custom status
+- Clears when you pause, and you can turn that off
+- Songs without lyrics can be shown too
+- Lines that mix Persian or Arabic with English keep their words in the right order
+
+**Lyrics**
+
+- Found by themselves on [LRCLib](https://lrclib.net), with no account or API key
+- Search by title, artist or a line you remember, and pick the version you want
+- Paste your own, with or without times
+- Word by word lighting (beta)
+- Sync by tapping, per line or per word, with undo
+- Lyrics without times still show in the window
+- Everything is saved for each song, so it's there the next time
+- Remove lyrics that don't belong, copy one line or all of them
+
+**Player**
+
+- Works with any player that shows up in Windows' own media controls, including Spotify, Apple Music and music in your browser
+- Play, pause, next, previous, move along the timeline, change the volume or mute
+- Right-click a line and choose **Play from here** to jump to it
+
+Not every player allows all of that. Apple Music, for one, doesn't let other programs move the timeline.
+
+**The app**
+
+- Colours that follow the cover
+- Lives in the tray. Rest the mouse on the icon to see the current line, click it to open the window, right-click it for the menu
+- Right-click menus throughout the window
+- Works from the keyboard too: Space plays and pauses, Ctrl+F searches, Esc goes back
+- Follows Windows' setting for animations
+- Starts with Windows if you want it to
+- Its own installer, which also updates and removes the app, and doesn't need administrator rights
+
+## Getting started
+
+There's no ready-made download of this version yet, so you build it yourself. You need Rust and the Visual Studio C++ build tools.
+
+```
+git clone https://github.com/Kh8da/lyric-status.git
+cd lyric-status
+cargo build --release
+```
+
+1. Run `target\release\LyricStatus.exe`. To install it properly, copy it to `LyricStatusSetup.exe` and run that. A copy with `setup` in its name is the installer.
+2. Open Discord on the same PC.
+3. Play a song.
+
+`cargo test` runs the tests and saves pictures of every window in `target\look`.
+
+## Activity or custom status
+
+**Activity** is the default. It's the card in the picture at the top, sent through the Discord app on your PC. It needs no password or token.
+
+**Custom status** puts the line in your own status text and needs your Discord token. Discord's rules forbid this kind of automation, and it can get your account banned. It's off unless you turn it on. When you pause the song or quit the app, your old status comes back.
+
+Discord only takes five changes every 20 seconds, so it can't follow single words. With **Word by word** on, it gets long, slow lines in pieces instead.
+
+Songs without lyrics, or whose lyrics have no times, stay off your profile. Turn on **Show songs without lyrics** in the settings if you want them there anyway. Videos and web pages that don't name an artist still stay off.
 
 ## What it stores and sends
 
 - Settings and lyrics are kept in `%APPDATA%\LyricStatus`.
 - A token, if you add one, is encrypted by Windows for your account and only ever sent to discord.com.
-- Song names go to LRCLib to find lyrics, and to Deezer, then Apple, to find the cover for your Discord activity. Videos and web pages that don't name an artist aren't looked up unless you search for them.
+- Song names go to LRCLib to find lyrics. For the Discord card they also go to Deezer, then Apple, to find the cover, and to ListenBrainz to find the Spotify link.
+- Videos and web pages that don't name an artist aren't looked up unless you search for them.
 
-## Building it
+## The old version
 
-You need Rust and the Visual Studio C++ build tools.
+Version 1 ran on Node.js and opened in the browser. It's still here under the [v1.0.0 tag](https://github.com/Kh8da/lyric-status/tree/v1.0.0).
 
-```
-cargo build --release
-```
+<p align="center">
+<a href="https://bunq.me/pouvid?description=Donate"><img src="docs/donate.webp" height="52" alt="Donate"></a>
+</p>
 
-The program is `target\release\LyricStatus.exe`. A copy whose name contains `setup` is the installer. `cargo test` runs the tests and saves pictures of every window in `target\look`.
-
-Made by [Kh8da](https://kh8da.com). MIT License.
+<p align="center">Made by <a href="https://kh8da.com">Kh8da</a>. MIT License. The songs and covers in the pictures belong to their owners.</p>

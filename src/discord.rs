@@ -2,6 +2,7 @@
 //! or as the custom status with a token. A thread of its own does the talking.
 
 use crate::{
+    art::Art,
     config,
     http::Host,
     json::{quote, Json},
@@ -36,8 +37,8 @@ pub struct Said {
     pub title: String,
     pub artist: String,
     pub album: String,
-    /// Where its cover is on the web, if that is known.
-    pub cover: String,
+    /// Its cover and its page on the web, if they are known.
+    pub art: Art,
     /// When the song began and ends, in milliseconds since 1970. 0 while paused.
     pub from: i64,
     pub to: Option<i64>,
@@ -48,7 +49,7 @@ pub struct Said {
 impl Said {
     /// True when Discord would show the same thing.
     fn same(&self, o: &Said) -> bool {
-        (&self.line, &self.title, &self.artist, &self.album, &self.cover) == (&o.line, &o.title, &o.artist, &o.album, &o.cover) && (self.from - o.from).abs() < 2000
+        (&self.line, &self.title, &self.artist, &self.album, &self.art) == (&o.line, &o.title, &o.artist, &o.album, &o.art) && (self.from - o.from).abs() < 2000
     }
 }
 
@@ -351,8 +352,11 @@ fn activity(s: &Said) -> String {
     let second = if s.lyric { &s.line } else { &s.artist };
     let second = if second.is_empty() { String::new() } else { format!(",\"state\":{}", quote(&fit(second))) };
     let mut assets = vec![];
-    if !s.cover.is_empty() {
-        assets.push(format!("\"large_image\":{}", quote(&s.cover)));
+    if !s.art.cover.is_empty() {
+        assets.push(format!("\"large_image\":{}", quote(&s.art.cover)));
+        if !s.art.page.is_empty() {
+            assets.push(format!("\"large_url\":{}", quote(&s.art.page)));
+        }
     }
     let third = if s.album.is_empty() && s.lyric { &s.artist } else { &s.album };
     if !third.is_empty() {
@@ -640,19 +644,20 @@ mod tests {
     fn activities_are_valid() {
         let s = Said {
             line: "He said \"go\"\\".into(), lyric: true, title: "T".into(), artist: "Nora".into(), album: "Harbour".into(),
-            cover: "https://a.test/c.jpg".into(), from: 1000, to: Some(5000), until: None,
+            art: Art { cover: "https://a.test/c.jpg".into(), page: "https://a.test/song".into() }, from: 1000, to: Some(5000), until: None,
         };
         let j = Json::parse(&activity(&s)).unwrap();
         assert_eq!((j.str("state"), j.num("status_display_type")), (Some("He said \"go\"\\"), Some(1.)));
         assert_eq!(j.get("timestamps").unwrap().num("end"), Some(5000.));
         let of = |j: &Json, k: &str| j.get("assets").and_then(|a| a.str(k)).map(String::from);
         assert_eq!((of(&j, "large_image").as_deref(), of(&j, "large_text").as_deref()), (Some("https://a.test/c.jpg"), Some("Harbour")));
+        assert_eq!(of(&j, "large_url").as_deref(), Some("https://a.test/song"));
         assert_eq!(j.get("buttons").unwrap().list()[0].str("url"), Some(setup::SITE));
         let paused = Json::parse(&activity(&Said { to: None, from: 0, album: String::new(), ..s.clone() })).unwrap();
         assert_eq!((paused.get("timestamps"), of(&paused, "large_text").as_deref()), (None, Some("Nora")));
         // Without lyrics, the artist takes their place.
-        let bare = Json::parse(&activity(&Said { lyric: false, album: String::new(), cover: String::new(), ..s })).unwrap();
-        assert_eq!((bare.str("state"), bare.num("status_display_type"), of(&bare, "large_text")), (Some("Nora"), Some(2.), None));
+        let bare = Json::parse(&activity(&Said { lyric: false, album: String::new(), art: Art::default(), ..s })).unwrap();
+        assert_eq!((bare.str("state"), bare.num("status_display_type"), of(&bare, "large_text").or(of(&bare, "large_url"))), (Some("Nora"), Some(2.), None));
     }
 
     #[test]
